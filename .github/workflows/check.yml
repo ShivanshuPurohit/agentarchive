@@ -4,23 +4,25 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: macos-latest
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.8.23"
           python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: viewer/package-lock.json
+      - if: runner.os == 'macOS'
+        run: brew install restic zstd
+      - if: runner.os == 'Linux' # Ubuntu's own restic is too old to share sessions.
+        run: |
+          curl -fsSL https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_amd64.bz2 | bunzip2 > /tmp/restic
+          sudo install /tmp/restic /usr/local/bin/restic
       - run: uv sync --locked
-      - run: npm --prefix viewer ci
-      - run: npm --prefix viewer test
-      - run: npm --prefix viewer run build
       - run: uv run python -m unittest discover -s tests
+      - run: node --test tests/test_viewer_frontend.mjs
       - run: uv build
       - run: uv run python scripts/check_distribution.py dist/*
       - run: |

@@ -10,7 +10,7 @@ import re
 import reasoning_index
 import shlex
 import sqlite3
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from . import catalog, common as utils, config as configuration, storage
 from .common import VERSION
@@ -47,16 +47,29 @@ def source_quick_counts(config: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def render_status(config: Dict[str, Any], conn: sqlite3.Connection) -> None:
+def device_lines(conn: sqlite3.Connection) -> List[str]:
+    return [
+        f"- Also searchable: sessions `{row['device']}` had shared by `{row['shared_utc']}`"
+        for row in conn.execute("SELECT device,shared_utc FROM devices ORDER BY device")
+    ]
+
+
+def render_status(
+    config: Dict[str, Any],
+    conn: sqlite3.Connection,
+    *,
+    snapshot_count: Optional[int] = None,
+) -> None:
     state = configuration.state_root(config)
     latest = catalog.latest_success(conn)
-    snapshots = storage.restic(config, ["snapshots", "--json"], check=False)
-    snapshot_count = 0
-    if snapshots.returncode == 0:
-        with contextlib.suppress(Exception):
-            snapshot_count = len(json.loads(snapshots.stdout or "[]"))
+    if snapshot_count is None:
+        snapshots = storage.restic(config, ["snapshots", "--json"], check=False)
+        snapshot_count = 0
+        if snapshots.returncode == 0:
+            with contextlib.suppress(Exception):
+                snapshot_count = len(json.loads(snapshots.stdout or "[]"))
     pending = len(list((state / "queue").glob("*.json")))
-    offsite = config.get("offsite") or {}
+    shared = config.get("offsite") or {}
     lines = [
         "# Agent archive status",
         "",
@@ -64,8 +77,9 @@ def render_status(config: Dict[str, Any], conn: sqlite3.Connection) -> None:
         "",
         f"- Local encrypted repository: `{config['local_repository']}`",
         f"- Local snapshots: **{snapshot_count:,}**",
-        f"- Encrypted restic off-device repository: "
-        f"**{'configured' if offsite.get('enabled') else 'not configured'}**",
+        f"- Shared folder for all devices: `{shared['repository']}`" if shared.get("enabled")
+        else "- Shared folder for all devices: **not connected**",
+        *device_lines(conn),
         f"- Queued hook requests: **{pending:,}**",
     ]
     reasoning_counts = reasoning_index.stats(conn)
@@ -250,13 +264,14 @@ def render_start_here(config: Dict[str, Any], conn: sqlite3.Connection) -> None:
     lines = [
         "# Agent work archive: start here",
         "",
-        "This is the live cross-harness entry point. Its Markdown, session capsules, SQLite catalog, and original live source files are plaintext and directly readable under this macOS account. The encrypted restic snapshots are a separate disaster-recovery layer and are not used for ordinary search or onboarding.",
+        "This is the live cross-harness entry point. Its Markdown, session capsules, SQLite catalog, and original live source files are plaintext and directly readable under this user account. The encrypted restic snapshots are a separate disaster-recovery layer and are not used for ordinary search or onboarding.",
         "",
         (
             f"Indexed through successful capture `{latest['capture_id']}` finished `{latest['finished_utc']}`."
             if latest else
             "No successful incremental capture is recorded yet."
         ),
+        *device_lines(conn),
         "If the needed work is newer, run a filtered capture or inspect only an already-known non-incognito source coordinate; never recursively search the live transcript roots.",
         "",
         "## Read path",
@@ -277,6 +292,10 @@ def render_start_here(config: Dict[str, Any], conn: sqlite3.Connection) -> None:
         "",
         f"- Claude sessions indexed: **{counts.get('claude', 0):,}**",
         f"- Codex threads indexed: **{counts.get('codex', 0):,}**",
+        f"- Pi sessions indexed: **{counts.get('pi', 0):,}**",
+        f"- Muse sessions indexed: **{counts.get('muse', 0):,}**",
+        f"- Kimi sessions indexed: **{counts.get('kimi', 0):,}**",
+        f"- Antigravity sessions indexed: **{counts.get('antigravity', 0):,}**",
         f"- Deduplicated readable reasoning payloads: **{reasoning_counts['payloads']:,}** "
         f"from **{reasoning_counts['occurrences']:,}** raw occurrences",
         "- Deterministic capsules contain no inferred success claims; exact transcripts decide.",
@@ -298,17 +317,19 @@ def render_start_here(config: Dict[str, Any], conn: sqlite3.Connection) -> None:
         "",
         "```bash",
         f"{cli} search 'timeout AND retry'",
+        f"{cli} search timeout AND retry --limit 20 --json",
         f"{cli} reasoning 'rejected approach'",
         f"{cli} search 'SESSION_UUID'",
         f"{cli} context 'i:codex:BLOCK_ID' --max-chars 4000",
         f"{cli} context 'r:codex:PAYLOAD_ID' --max-chars 4000",
         f"{cli} context 'l:claude:BLOCK_ID' --max-chars 4000",
         f"{cli} context '/absolute/raw/path.jsonl:LINE' --max-chars 4000",
+        f"{cli} record --kind decision --title 'TITLE' --body 'WHY' --evidence-query 'QUERY'",
         f"{cli} serve",
         f"{cli} status",
         "```",
         "",
-        "Search is a terse routing step (eight deduplicated 40-token hit cards by default). Its text view uses compact session coordinates; selected `context` output and `search --json` retain full provenance. Expand only a selected hit ID or incremental raw coordinate; do not ingest a whole transcript or raise the character budget speculatively.",
+        "Search is a terse routing step (eight deduplicated 40-token hit cards by default). Its text view uses compact session coordinates; selected `context` output and `search --json` retain full provenance. Expand only a selected hit ID or incremental raw coordinate; do not ingest a whole transcript or raise the character budget speculatively. Plain multi-word queries need no shell quotes; keep quotes around FTS phrase quotes or `*` prefixes. An argument error prints only that subcommand's usage.",
         "",
         "Summaries route; raw archived evidence decides. Authentication files and browser credentials are deliberately excluded from capture.",
     ]

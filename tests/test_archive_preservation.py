@@ -1,5 +1,6 @@
 """Preservation behavior preserved from the original archive test suite."""
 
+import concurrent.futures
 import json
 import inspect
 import pathlib
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 import agent_archive as aa
-from agentarchive import capture, metadata, recovery, storage
+from agentarchive import capture, catalog, metadata, recovery, storage
 
 
 class ArchivePreservationTests(unittest.TestCase):
@@ -18,113 +19,6 @@ class ArchivePreservationTests(unittest.TestCase):
         self.assertNotIn("recover_incomplete_stages", source)
         self.assertNotIn("audit_staging", source)
         self.assertIn("prior staging trees are not scanned", source)
-
-    def test_raw_replica_manifest_detects_byte_changes_and_conflicts(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = pathlib.Path(temp)
-            config = aa.default_config(root / "state")
-            config["excluded_workspaces"] = []
-            for harness in ("claude", "codex"):
-                source = root / harness
-                source.mkdir()
-                config["sources"][harness]["root"] = str(source)
-            for definition in aa.raw_replica_definitions(config):
-                folder = pathlib.Path(definition["path"])
-                folder.mkdir(parents=True)
-                (folder / "evidence.jsonl").write_text(
-                    '{"tool_result":"complete"}\n', encoding="utf-8"
-                )
-            created = aa.write_raw_replica_manifest(config)
-            manifest = pathlib.Path(created["manifest"])
-            identical = aa.verify_raw_replica_manifest(config, manifest)
-            self.assertEqual(identical["status"], "identical")
-            changed_path = pathlib.Path(
-                next(
-                    definition["path"]
-                    for definition in aa.raw_replica_definitions(config)
-                    if definition["id"] == "agentarchive-codex-sessions"
-                )
-            ) / "evidence.jsonl"
-            changed_path.write_text('{"tool_result":"changed!"}\n', encoding="utf-8")
-            different = aa.verify_raw_replica_manifest(config, manifest)
-            self.assertEqual(different["status"], "different")
-            self.assertEqual(different["changed_count"], 1)
-            conflict = changed_path.with_name("evidence.sync-conflict-20260830.jsonl")
-            conflict.write_text("conflict\n", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "conflict files"):
-                aa.write_raw_replica_manifest(config)
-
-    def test_offsite_setup_refuses_excluded_history_without_explicit_acknowledgement(self):
-        with tempfile.TemporaryDirectory() as temp:
-            config_path = pathlib.Path(temp) / "config.json"
-            config = aa.default_config(pathlib.Path(temp) / "state")
-            config["excluded_workspaces"] = ["/private/incognito"]
-            aa.write_json(config_path, config)
-            with mock.patch.object(storage, "restic") as restic_mock:
-                with self.assertRaisesRegex(RuntimeError, "excluded workspaces"):
-                    aa.configure_offsite(config_path, "rclone:drive:archive", None)
-            restic_mock.assert_not_called()
-            self.assertFalse(aa.read_json(config_path)["offsite"]["enabled"])
-
-    def test_offsite_setup_migrates_and_verifies_before_committing_config(self):
-        with tempfile.TemporaryDirectory() as temp:
-            config_path = pathlib.Path(temp) / "config.json"
-            config = aa.default_config(pathlib.Path(temp) / "state")
-            config["excluded_workspaces"] = []
-            aa.write_json(config_path, config)
-            repository_config = json.dumps(
-                {"id": "repo", "chunker_polynomial": "same-polynomial"}
-            )
-            source_rows = [{"id": "source-one"}, {"id": "source-two"}]
-            destination_rows = [
-                {"id": "dest-one", "original": "source-one"},
-                {"id": "dest-two", "original": "source-two"},
-            ]
-            responses = [
-                subprocess.CompletedProcess([], 0, "[]", ""),
-                subprocess.CompletedProcess([], 0, repository_config, ""),
-                subprocess.CompletedProcess([], 0, repository_config, ""),
-                subprocess.CompletedProcess([], 0, json.dumps(source_rows), ""),
-                subprocess.CompletedProcess([], 0, "copied", ""),
-                subprocess.CompletedProcess([], 0, json.dumps(destination_rows), ""),
-                subprocess.CompletedProcess([], 0, "no errors", ""),
-            ]
-            with mock.patch.object(storage, "restic", side_effect=responses) as restic_mock:
-                result = aa.configure_offsite(
-                    config_path,
-                    "rclone:drive:AgentArchive/restic",
-                    None,
-                )
-            committed = aa.read_json(config_path)
-            self.assertTrue(committed["offsite"]["enabled"])
-            self.assertEqual(result["local_snapshot_count"], 2)
-            self.assertEqual(result["offsite_snapshot_count"], 2)
-            self.assertTrue(result["migrated_existing"])
-            copy_args = restic_mock.call_args_list[4].args[1]
-            self.assertEqual(copy_args[0], "copy")
-            self.assertIn("--from-repo", copy_args)
-            self.assertIn("--host", copy_args)
-            self.assertEqual(restic_mock.call_args_list[-1].kwargs["offsite"], True)
-
-    def test_offsite_setup_failure_never_enables_destination(self):
-        with tempfile.TemporaryDirectory() as temp:
-            config_path = pathlib.Path(temp) / "config.json"
-            config = aa.default_config(pathlib.Path(temp) / "state")
-            config["excluded_workspaces"] = []
-            aa.write_json(config_path, config)
-            responses = [
-                subprocess.CompletedProcess([], 0, "[]", ""),
-                subprocess.CompletedProcess(
-                    [], 0, json.dumps({"id": "local", "chunker_polynomial": "a"}), ""
-                ),
-                subprocess.CompletedProcess(
-                    [], 0, json.dumps({"id": "remote", "chunker_polynomial": "b"}), ""
-                ),
-            ]
-            with mock.patch.object(storage, "restic", side_effect=responses):
-                with self.assertRaisesRegex(RuntimeError, "incompatible chunker"):
-                    aa.configure_offsite(config_path, "remote:path", None)
-            self.assertFalse(aa.read_json(config_path)["offsite"]["enabled"])
 
     def test_restic_check_removes_only_stale_locks_and_retries_once(self):
         locked = subprocess.CompletedProcess([], 11, "", "repository locked")
@@ -172,8 +66,8 @@ class ArchivePreservationTests(unittest.TestCase):
         self.assertEqual(result["status"], "ok")
         self.assertIs(result["capture"], captured)
         self.assertIs(result["verify"], verified)
-        capture_mock.assert_called_once_with({}, "manual-user-request", check_repository=False)
-        verify_mock.assert_called_once_with({}, catalog_snapshot_checked=True)
+        capture_mock.assert_called_once_with({}, "manual-user-request", check_repository=False, shared=None)
+        verify_mock.assert_called_once_with({}, catalog_snapshot_checked=True, earlier_check=None, snapshot_count=None)
 
     def test_backup_does_not_reuse_a_failed_capture_check_or_hide_verify_failure(self):
         for captured_status, verified_status in (("failed", "ok"), ("complete", "failed")):
@@ -182,7 +76,9 @@ class ArchivePreservationTests(unittest.TestCase):
                     with mock.patch.object(capture, "verify_archive", return_value={"status": verified_status}) as verify_mock:
                         result = aa.backup_archive({}, "test")
                 self.assertEqual(result["status"], "failed")
-                verify_mock.assert_called_once_with({}, catalog_snapshot_checked=captured_status == "complete")
+                verify_mock.assert_called_once_with(
+                    {}, catalog_snapshot_checked=captured_status == "complete", earlier_check=None,
+                    snapshot_count=None)
 
     def test_backup_uses_explicit_parent_snapshot(self):
         previous = "a" * 64
@@ -229,8 +125,58 @@ class ArchivePreservationTests(unittest.TestCase):
         self.assertEqual(snapshot, created)
         backup_args = mocked.call_args_list[1].args[1]
         self.assertIn("--parent", backup_args)
+        self.assertIn("--ignore-inode", backup_args)
+        self.assertIn("--no-scan", backup_args)
         self.assertIn(previous, backup_args)
         self.assertNotIn("latest", backup_args)
+
+    def test_authoritative_catalog_snapshot_omits_derived_blocks_and_passes_quick_check(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            config = aa.default_config(root / "state")
+            aa.ensure_private_tree(root / "state")
+            conn = aa.connect_catalog(config)
+            try:
+                conn.execute(
+                    "INSERT INTO captures(capture_id,started_utc,reason,status) VALUES('c1','2026-12-12T00:00:00Z','test','complete')"
+                )
+                conn.execute(
+                    "INSERT INTO records(record_id,kind,title,body,created_utc,updated_utc) "
+                    "VALUES('r1','decision','keep me','authoritative','2026-12-12T00:00:00Z','2026-12-12T00:00:00Z')"
+                )
+                conn.execute(
+                    "INSERT INTO sessions(harness,session_id,cwd,updated_capture) VALUES('claude','s1','/pub','c1')"
+                )
+                cur = conn.execute(
+                    "INSERT INTO blocks(harness,session_id,source_relpath,line_no,block_index,text,text_sha256,capture_id) "
+                    "VALUES('claude','s1','projects/a.jsonl',1,0,'derived body','h1','c1')"
+                )
+                conn.execute(
+                    "INSERT INTO blocks_fts(rowid,text,harness,session_id,source_relpath,line_no,block_id,role,kind,tool_name) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (cur.lastrowid, "derived body", "claude", "s1", "projects/a.jsonl", 1, cur.lastrowid, "user", "text", ""),
+                )
+                conn.commit()
+                stage = root / "stage"
+                evidence = aa.backup_catalog_to_stage(conn, stage, validate=True)
+                self.assertEqual(evidence["method"], "authoritative-catalog-export")
+                self.assertEqual(evidence["integrity"], "ok")
+                catalog.validate_live_metadata(conn)
+            finally:
+                conn.close()
+            snap_db = stage / "meta" / "catalog.sqlite"
+            self.assertTrue(snap_db.is_file())
+            self.assertFalse(pathlib.Path(str(snap_db) + "-wal").exists())
+            self.assertFalse(pathlib.Path(str(snap_db) + "-shm").exists())
+            snap = catalog.open_readonly(snap_db)
+            try:
+                self.assertEqual(snap.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                self.assertEqual(snap.execute("SELECT title FROM records WHERE record_id='r1'").fetchone()[0], "keep me")
+                self.assertEqual(snap.execute("SELECT COUNT(*) FROM captures").fetchone()[0], 1)
+                self.assertEqual(snap.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
+                self.assertEqual(snap.execute("SELECT COUNT(*) FROM blocks").fetchone()[0], 0)
+            finally:
+                snap.close()
 
     def test_sqlite_online_backup(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -300,22 +246,16 @@ class ArchivePreservationTests(unittest.TestCase):
             "",
         )
         sidecar = subprocess.CompletedProcess([], 0, metadata, "")
-        with mock.patch.object(
-            storage,
-            "restic",
-            side_effect=[sentinel, sidecar],
-        ) as mocked:
-            ok, detail = aa.verify_snapshot_sentinel(
-                {},
-                "snapshot",
-                "capture",
-                "manifest",
-            )
-        self.assertTrue(ok, detail)
-        self.assertEqual(
-            mocked.call_args_list[1].args[1],
-            ["dump", "snapshot", "/meta/platform-metadata.jsonl"],
-        )
+        def verify(metadata_dump):
+            dumps = {"/meta/restore-sentinel.json": sentinel, "/meta/platform-metadata.jsonl": metadata_dump}
+            with mock.patch.object(storage, "restic", side_effect=lambda config, args, **_: dumps[args[-1]]):
+                return aa.verify_snapshot_sentinel({}, "snapshot", "capture", "manifest")
+
+        self.assertEqual(verify(sidecar), (True, "ok"))
+        ok, detail = verify(subprocess.CompletedProcess([], 0, metadata + "tampered", ""))
+        self.assertFalse(ok)
+        self.assertIn("digest mismatch", detail)
+        self.assertEqual(verify(subprocess.CompletedProcess([], 1, "", "not found")), (False, "not found"))
 
     def test_verify_targets_the_recorded_latest_successful_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -348,25 +288,66 @@ class ArchivePreservationTests(unittest.TestCase):
             )
             conn.commit()
             conn.close()
-            checked = subprocess.CompletedProcess([], 0, "ok", "")
-            sentinel = subprocess.CompletedProcess(
-                [],
-                0,
-                json.dumps(
-                    {
-                        "capture_id": "latest-capture",
-                        "manifest_sha256": "recorded-manifest",
-                    }
-                ),
-                "",
-            )
-            snapshots = subprocess.CompletedProcess([], 0, "[]", "")
-            with mock.patch.object(
-                storage,
-                "restic",
-                side_effect=[checked, sentinel, snapshots],
-            ) as mocked:
-                result = aa.verify_archive(config)
-            self.assertEqual(result["status"], "ok")
-            dump_args = mocked.call_args_list[1].args[1]
-            self.assertEqual(dump_args[0:2], ["dump", "recorded-snapshot"])
+            sentinel = json.dumps({"capture_id": "latest-capture", "manifest_sha256": "recorded-manifest"})
+            newest = ["check", "--no-lock", "--tag", "capture-latest-capture"]
+
+            def verify(earlier=None, broken=()):
+                """Statuses by command; `broken` names the checks that find damage."""
+                calls = []
+
+                def restic(_config, args, **_):
+                    calls.append(args)
+                    if args[0] == "dump":
+                        return subprocess.CompletedProcess([], 0, sentinel, "")
+                    return subprocess.CompletedProcess([], int(tuple(args) in broken), "[]", "damaged")
+
+                check = None
+                if earlier is not None:
+                    check = concurrent.futures.Future()
+                    check.set_result(subprocess.CompletedProcess([], earlier, "", ""))
+                with mock.patch.object(storage, "restic", side_effect=restic):
+                    status = aa.verify_archive(config, earlier_check=check)["status"]
+                self.assertEqual({args[2] for args in calls if args[0] == "dump"}, {"recorded-snapshot"})
+                return status, [args for args in calls if args[0] == "check"]
+
+            self.assertEqual(verify(), ("ok", [["check"]]))
+            # A clean check that overlapped the capture leaves only the new snapshot to check.
+            self.assertEqual(verify(earlier=0), ("ok", [newest]))
+            # Any doubt about either part repeats the whole check, and that one decides.
+            self.assertEqual(verify(earlier=1), ("ok", [newest, ["check"]]))
+            self.assertEqual(verify(earlier=0, broken=[tuple(newest)]), ("ok", [newest, ["check"]]))
+            self.assertEqual(verify(earlier=1, broken=[("check",)]), ("failed", [newest, ["check"]]))
+
+    def test_copy_clone_preserves_directory_symlinks_mtime_and_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            src = root / "src"
+            (src / "sub").mkdir(parents=True)
+            data_file = src / "sub" / "hello.txt"
+            data_file.write_text("payload", encoding="utf-8")
+            aa.os.chmod(data_file, 0o640)
+            aa.os.utime(data_file, ns=(1_700_000_000_000_000_000, 1_700_000_000_123_456_000))
+            link = src / "sub" / "link"
+            link.symlink_to("hello.txt")
+            src_stat = data_file.stat()
+
+            dst_fast = root / "dst_fast"
+            warnings_fast = []
+            storage.copy_clone(src, dst_fast, warnings_fast)
+            self.assertEqual(warnings_fast, [])
+            cloned_file = dst_fast / "sub" / "hello.txt"
+            self.assertEqual(cloned_file.read_text(encoding="utf-8"), "payload")
+            self.assertEqual(cloned_file.stat().st_mtime_ns, src_stat.st_mtime_ns)
+            self.assertEqual(aa.stat.S_IMODE(cloned_file.stat().st_mode), 0o640)
+            self.assertTrue((dst_fast / "sub" / "link").is_symlink())
+            self.assertEqual(aa.os.readlink(dst_fast / "sub" / "link"), "hello.txt")
+
+            dst_fallback = root / "dst_fallback"
+            warnings_fb = []
+            with mock.patch.object(storage, "_macos_clonefile", return_value=False):
+                storage.copy_clone(src, dst_fallback, warnings_fb)
+            self.assertEqual(warnings_fb, [])
+            fb_file = dst_fallback / "sub" / "hello.txt"
+            self.assertEqual(fb_file.read_text(encoding="utf-8"), "payload")
+            self.assertEqual(fb_file.stat().st_mtime_ns, src_stat.st_mtime_ns)
+            self.assertTrue((dst_fallback / "sub" / "link").is_symlink())

@@ -140,3 +140,76 @@ class ArchiveIndexingTests(unittest.TestCase):
             self.assertEqual(counts["deleted"], 1)
             self.assertEqual({row["change_kind"] for row in rows}, {"new", "deleted"})
             conn.close()
+
+    def test_hook_inbox_duplicate_is_skipped_when_canonical_present_and_indexed_when_orphan(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            config = aa.default_config(root / "state")
+            aa.ensure_private_tree(root / "state")
+            conn = aa.connect_catalog(config)
+            try:
+                sid_dup = "11111111-1111-4111-8111-111111111111"
+                sid_orphan = "22222222-2222-4222-8222-222222222222"
+                stage = root / "stage"
+                canonical = stage / "data/claude/projects/repo" / f"{sid_dup}.jsonl"
+                hook_dup = stage / "data/hook_inbox/claude" / sid_dup / "20261212T000000Z/transcript.jsonl"
+                hook_orphan = stage / "data/hook_inbox/claude" / sid_orphan / "20261212T000000Z/transcript.jsonl"
+                for p in (canonical, hook_dup, hook_orphan):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                dup_line = '{"timestamp":"2026-12-12T00:00:00Z","sessionId":"' + sid_dup + '","cwd":"/pub","message":{"role":"user","content":"dup-body"}}\n'
+                orphan_line = '{"timestamp":"2026-12-12T00:00:00Z","sessionId":"' + sid_orphan + '","cwd":"/pub","message":{"role":"user","content":"orphan-body"}}\n'
+                canonical.write_text(dup_line, encoding="utf-8")
+                hook_dup.write_text(dup_line, encoding="utf-8")
+                hook_orphan.write_text(orphan_line, encoding="utf-8")
+                aa.index_capture(config, conn, stage, "c1", [])
+                dup_rows = conn.execute(
+                    "SELECT source_relpath FROM blocks WHERE session_id=?", (sid_dup,)
+                ).fetchall()
+                self.assertEqual([r[0] for r in dup_rows], [f"projects/repo/{sid_dup}.jsonl"])
+                orphan_rows = conn.execute(
+                    "SELECT source_relpath FROM blocks WHERE session_id=?", (sid_orphan,)
+                ).fetchall()
+                self.assertEqual(len(orphan_rows), 1)
+                self.assertTrue(orphan_rows[0][0].startswith(f"claude/{sid_orphan}/"))
+            finally:
+                conn.close()
+
+    def test_persist_inventory_refreshes_drifted_mtime_for_unchanged_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            config = aa.default_config(root / "state")
+            aa.ensure_private_tree(root / "state")
+            conn = aa.connect_catalog(config)
+            try:
+                stage = root / "stage"
+                rollout = stage / "data" / "codex" / "sessions" / "rollout.jsonl"
+                rollout.parent.mkdir(parents=True)
+                rollout.write_text('{"event":"same-bytes"}\n', encoding="utf-8")
+                info = rollout.stat()
+                digest = common.sha256_file(rollout)
+                conn.execute(
+                    """
+                    INSERT INTO latest_files(
+                        harness,relpath,file_type,size_bytes,mtime_ns,mode,uid,gid,
+                        sha256,link_target,present,first_capture,last_capture
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,1,'prior','prior')
+                    """,
+                    (
+                        "codex", "sessions/rollout.jsonl", "file", info.st_size,
+                        info.st_mtime_ns - 10_000_000_000, aa.stat.S_IMODE(info.st_mode),
+                        info.st_uid, info.st_gid, digest, None,
+                    ),
+                )
+                conn.commit()
+                rows, counts = aa.inventory_stage(conn, stage, "c1")
+                self.assertEqual(counts["unchanged"], 1)
+                aa.persist_inventory(conn, "c1", rows)
+                conn.commit()
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
+                with mock.patch.object(common, "sha256_file") as hashed:
+                    rows2, counts2 = aa.inventory_stage(conn, stage, "c2")
+                hashed.assert_not_called()
+                self.assertEqual(counts2["unchanged"], 1)
+                self.assertEqual(rows2[0]["sha256"], digest)
+            finally:
+                conn.close()

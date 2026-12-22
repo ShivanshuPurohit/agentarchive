@@ -1,28 +1,30 @@
 # AgentArchive
 
-AgentArchive continuously preserves local Claude Code and Codex work without relying on either client’s retention policy.
+AgentArchive continuously preserves local Claude Code, Codex, pi, Muse, Kimi, and Google Antigravity work without relying on a harness’s retention policy.
 
 ## Quick start
 
-The capture service targets macOS with APFS, Python 3.9 or newer, and `restic`
-available on `PATH`. The Python runtime uses only the standard library. Use `uv` for the development
-environment and local package installation. Building the viewer requires Node.js
-22.12 or newer; installed wheels include the viewer and do not require Node.
-The portable reader also runs inside WSL.
+AgentArchive runs on macOS and on Linux, including WSL, with Python 3.9 or newer
+and `restic` on `PATH`. The Python runtime uses only the standard library and the
+local rollout viewer is dependency-free HTML, CSS, and vanilla JavaScript (no
+Node.js or frontend build step required). Use `uv` for the development
+environment and local package installation.
 
 With Claude Code and Codex initialized on the machine, run:
 
 ```bash
 uv sync --locked
-npm --prefix viewer ci
-npm --prefix viewer run build
 uv run agent-archive install --activate
 uv run agent-archive backup
 uv run agent-archive browse
 ```
 
+On Linux leave out `--activate`, which schedules captures through macOS's launchd.
+Run `backup` by hand or from cron there.
+
 Installation creates private configuration under
-`~/Library/Application Support/AgentArchive/config.json`. Edit that file for
+`~/Library/Application Support/AgentArchive/config.json`, on Linux
+`~/.local/share/AgentArchive/config.json`. Edit that file for
 source locations, workspace exclusions, historical indexes, or custom service
 identities. Fresh installations scan retained history without a date cutoff.
 See [CONFIGURATION.md](CONFIGURATION.md) for configuration and upgrade details.
@@ -33,16 +35,13 @@ See [CONFIGURATION.md](CONFIGURATION.md) for configuration and upgrade details.
 uv sync --locked
 uv run agent-archive --version
 uv run python -m unittest discover -s tests
-npm --prefix viewer test
-npm --prefix viewer ci
-npm --prefix viewer run build
+node --test tests/test_viewer_frontend.mjs
 uv build
 uv tool install .
 ```
 
-`uv build` produces a source archive and wheel in `dist/`. Build the viewer first;
-the build refuses to create an incomplete distribution. Both archives include the
-viewer assets and third-party notices. Neither includes local configuration,
+`uv build` produces a source archive and wheel in `dist/`. Both archives include the
+static viewer assets under `agentarchive/web/`. Neither includes local configuration,
 transcripts, private working files, or Git history. Nothing is uploaded by these
 commands. Package metadata explicitly blocks PyPI uploads for now.
 
@@ -61,11 +60,13 @@ existing Python consumers. The `agentarchive/` package contains the implementati
 - `catalog.py`, `reports.py`: schema, health records, capsules, and onboarding.
 - `capture.py`, `staging.py`, `storage.py`: capture orchestration, inventories,
   SQLite backups, and restic snapshots.
+- `exclusion.py`: taking excluded workspaces out of a staged capture.
 - `audit.py`, `recovery.py`, `metadata.py`: preserved-file accounting and verified
   staging recovery, including macOS metadata.
 - `install.py`, `schedule.py`, `runtime.py`: installation, scheduled operations,
-  and the shared runtime inventory used by Mac, portable export, and SSD seeding.
-- `replica.py`, `offsite.py`, `dedup.py`: replica verification and storage maintenance.
+  and the files an installation runs from.
+- `offsite.py`: exchanging sessions with your other devices.
+- `maintenance.py`, `dedup.py`: compaction, pruning, and workspace deduplication.
 - `common.py`, `config.py`: shared primitives and configuration.
 
 The existing standalone reasoning index, privacy filter, and transcript viewer
@@ -74,7 +75,7 @@ remain separate. Tests are grouped by behavior; run them with
 
 It has four deliberately separate layers:
 
-1. APFS copy-on-write staging and consistent SQLite backups.
+1. Copy-on-write staging, where the file system supports it, and consistent SQLite backups.
 2. Encrypted, chunk-deduplicated restic snapshots containing raw evidence and append-only manifests.
 3. A rebuildable SQLite catalog, incremental FTS index, and normalized readable-reasoning index.
 4. Deterministic Markdown capsules and a cross-harness `START_HERE.md` for agent onboarding.
@@ -83,19 +84,75 @@ The catalog, capsules, and onboarding Markdown are normal plaintext files readab
 
 Authentication files, browser credentials, caches, and temporary runtimes are excluded. Conversation files, externalized tool results, attachments, memories, tasks, custom instructions, useful configuration, and consistent Codex state databases are retained.
 
-That sentence describes the normal searchable capture. The cross-device setup
-uses a separate plaintext, device-namespaced Google Drive backup for complete
-homes; it never merges Mac machine state into WSL. See
-[CROSS_DEVICE.md](CROSS_DEVICE.md) for the exact Google Drive, Syncthing, WSL,
-SSD-seeding, privacy, and recovery contract.
+Several devices can search each other's sessions through one shared folder, for
+example on Google Drive. See [CROSS_DEVICE.md](CROSS_DEVICE.md).
 
-`excluded_workspaces` in `config.json` is a hard transcript boundary shared by
-Claude and Codex. A session whose recorded working directory is that path or a
+`excluded_workspaces` in `config.json` filters transcripts across all capture
+harnesses. Capture checks structured workspace metadata through the final JSONL
+record, including a workspace change after an earlier capture. Claude originals,
+child transcripts and checkpoints inherit an exclusion for the same session ID.
+A session whose recorded working directory is that path or a
 descendant is removed from capture staging before indexing or restic backup,
 rejected by Claude's checkpoint hook, omitted from exact-session lookup, and
 hidden from the live transcript viewer. Adding a root also purges any matching
-derived catalog rows and capsules. Live files under `~/.claude` and `~/.codex`
-are never changed; their retention remains the user's decision.
+derived catalog rows and capsules. Live harness files are never changed; their
+retention remains the user's decision. Kimi exclusions remove the complete staged
+session directory, including subagents, plans, file history, logs, and task output.
+
+What such a session left elsewhere stays out too: its entries in prompt histories,
+session lists, app state and app databases, and its copies of edited files, pastes,
+to-do lists, plans, attachments and Codex memories. A shared file that cannot be read
+to check this is left out with a warning. Three things remain by design: what a public
+session itself says about an excluded folder, a summary that Codex wrote from several
+sessions at once, and snapshots made before the exclusion was added. In databases over
+64 MB, scraps of deleted entries, such as an ID, can survive in half-used pages.
+Other programs running as the same OS user can open the original files directly.
+
+Pi transcripts are captured and indexed from `~/.pi/agent/sessions/`, separately
+from Codex even when pi uses the `openai-codex` provider. Run `agent-archive install`
+after upgrading to add this source to existing installations. Only `sessions/`
+is included; credentials and configuration are not. Pi uses the existing capture,
+search, reasoning, and `context i:pi:BLOCK_ID` paths; no new viewer or hook is added.
+
+Muse transcripts are captured and indexed from `~/.local/share/muse/sessions/`
+(one `session.jsonl` per session under a date shard, plus `subagent/` child
+logs), with `tui-history.jsonl`, `skills/`, and a consistent `session-index.db`
+backup. Authentication material under `~/.config/muse` is not included. Only
+committed conversation records are indexed: prompts, user steers, assistant
+messages, tool calls and results, readable reasoning summaries (committed
+reasoning ciphertext is never indexed), and model-call usage receipts.
+Approval-review logs stay in raw capture without becoming search sessions.
+Muse uses the existing capture, search, reasoning, and `context i:muse:BLOCK_ID`
+paths; no new viewer or hook is added.
+
+Kimi sessions are captured from `~/.kimi-code/sessions/`. Each main agent and
+subagent has an `agents/*/wire.jsonl` transcript; `state.json` supplies the
+workspace used for privacy filtering and parent/child metadata links related
+rollouts. Current protocol 1.5 and imported protocol 1.0 records are supported.
+Indexing uses authoritative prompt, text, thinking, tool-call/result, and
+`usage.record` events without duplicating their mirrored copies. Other session
+artifacts remain raw-only. Kimi uses the existing capture, search, reasoning,
+capsule, and `context i:kimi:BLOCK_ID` paths; no new viewer or hook is added.
+Run `agent-archive install` after upgrading to add Kimi to an existing config.
+
+Google Antigravity sessions are captured from both the desktop app
+(`~/.gemini/antigravity/`) and the `agy` CLI (`~/.gemini/antigravity-cli/`)
+under `sources.antigravity` (`root: ~/.gemini`). Capture retains `brain/`,
+`annotations/`, `antigravity-cli/history.jsonl`, and consistent SQLite backups
+of `conversation_summaries.db` while excluding OAuth credentials, caches, logs,
+and per-conversation binary `conversations/*.db` stores. Only the untruncated
+`brain/<id>/.system_generated/logs/transcript_full.jsonl` is indexed (not the
+truncated `transcript.jsonl` or `chunks/` mirrors), preserving full Gemini
+thought summaries, prompts, replies, tool calls/results, and per-call usage
+receipts (`input_tokens` uncached + `cache_read_tokens` cached). Workspace and
+parent/subagent lineage come from `conversation_summaries.db`, subagent
+descriptors, and `history.jsonl`; excluded workspaces remove the complete
+staged brain directory, annotations, subagent descriptors, history entries, and
+matching rows/FTS entries from staged `conversation_summaries.db`. Antigravity
+uses capture, search, reasoning, capsules, `context i:antigravity:BLOCK_ID`,
+and the live transcript viewer (`agent-archive serve`, including full thinking
+blocks, tool call/result pairing, uploaded media, and turn analysis). Run
+`agent-archive install` after upgrading to add Antigravity to an existing config.
 
 Claude Desktop's "Import Claude Code CLI sessions" rewrites a transcript in place
 and keeps the original beside it as `<id>.jsonl.pre-import`. Capture keeps both.
@@ -108,7 +165,7 @@ to both files alike.
 
 ## Installed locations
 
-- Program and private state: `~/Library/Application Support/AgentArchive/`
+- Program and private state: `~/Library/Application Support/AgentArchive/`, on Linux `~/.local/share/AgentArchive/`
 - CLI symlink: `~/.local/bin/agent-archive`
 - Daily job, including while on battery: `~/Library/LaunchAgents/org.agentarchive.capture.plist`
 - Weekly AC-power-only verification and restore test: `~/Library/LaunchAgents/org.agentarchive.verify.plist`
@@ -116,8 +173,9 @@ to both files alike.
 
 The restic password lives in the macOS login Keychain under service
 `org.agentarchive.restic-local` by default. Existing installations can retain a
-custom service name in private configuration. The password is not stored in
-this project, either harness home, or the restic repository.
+custom service name in private configuration. On Linux it is in
+`repository-password` in the state folder, readable only by you. The password is
+not stored in this project, either harness home, or the restic repository.
 
 The service does not wake the Mac. Claude's `SessionEnd` hook makes a fast APFS copy-on-write checkpoint of only the just-ended transcript and returns. Consolidation, hashing, SQLite backups, indexing, and restic work run once per day on either AC or battery power, while still deferring in Low Power Mode. The heavier weekly full-repository verification keeps its own AC-power requirement. The launchd jobs run with low CPU priority and low-priority I/O.
 
@@ -126,10 +184,11 @@ The service does not wake the Mac. Claude's `SessionEnd` hook makes a fast APFS 
 ```bash
 agent-archive status
 agent-archive backup
-agent-archive replica-manifest
-agent-archive replica-verify /path/to/raw-replica-manifest.json.gz
+agent-archive configure-offsite rclone:gdrive:agentarchive
+agent-archive pull
 agent-archive capture --reason manual
 agent-archive search 'timeout AND retry'
+agent-archive search timeout AND retry --limit 20 --json
 agent-archive reasoning 'rejected architecture'
 agent-archive browse
 agent-archive serve
@@ -138,25 +197,26 @@ agent-archive context 'i:codex:BLOCK_ID' --max-chars 4000
 agent-archive context 'r:codex:PAYLOAD_ID' --max-chars 4000
 agent-archive context 'l:claude:BLOCK_ID' --max-chars 4000
 agent-archive context '/absolute/raw/path.jsonl:LINE' --max-chars 4000
+agent-archive record --kind decision --title 'TITLE' --body 'WHY' --evidence-query 'QUERY'
 agent-archive verify --read-data
 agent-archive dedup-report
 agent-archive staging-audit
 agent-archive staging-cleanup
 ```
 
-`agent-archive backup` is the normal manual workflow: it captures both harnesses,
-writes the encrypted Restic snapshot, checks the catalog and repository, and
-restores the recorded sentinel. Repository checks automatically run Restic's
+`agent-archive backup` is the normal manual workflow: it captures all configured harnesses,
+writes the encrypted Restic snapshot, checks the catalog and repository,
+restores the recorded sentinel, and exchanges sessions with your other devices
+once one is connected. Repository checks automatically run Restic's
 stale-only `unlock` and retry once after lock exit code 11; active locks remain
 locked and make the command fail.
 
-Manual backup validates the consistent catalog snapshot while Restic stores it,
-then runs the repository check once during final verification. A capture cannot
+Manual backup validates the consistent catalog snapshot while Restic stores it.
+It checks the whole repository during the capture and the new snapshot during
+final verification. A capture cannot
 become successful before both writing and full catalog validation finish. Its result labels
 `verify.catalog_basis` as `checked capture snapshot`; standalone `verify` checks
-the current live catalog. This avoids two full catalog scans and two repository
-checks in one backup without omitting the captured-catalog integrity check or
-sentinel restore.
+the current live catalog.
 
 On APFS, the catalog snapshot uses a filesystem clone only after a successful
 WAL checkpoint and while holding a SQLite writer lock. A concurrent writer,
@@ -278,10 +338,14 @@ filters over one normalized event stream. Large item bodies load in bounded
 chunks, tool calls join to results by file-local call ID, and opaque reasoning
 is labeled rather than presented as recovered text.
 
-The viewer provides collapsed readable tool results, rich code/terminal/diff/media
-rendering, small per-call token footers, and turn analysis for recorded
-input/cache/output/reasoning counts. It builds from this checkout and the locked
-frontend dependencies. See [viewer build, usage semantics, and validation](viewer/README.md).
+The viewer renders transcripts in a clean Claude Desktop layout with grouped
+collapsible tool cards, collapsed-by-default chain-of-thought summaries (expandable
+individually or globally with `T`), unified edit diffs, ANSI terminal output,
+retained media previews, related subagent navigation, activity timeline, and
+per-turn token analysis. It ships directly as ~105 KB of zero-dependency static
+assets under `agentarchive/web/` (no Node/npm build required). When
+`/Applications/Claude.app` is installed locally on macOS, the server loads its
+UI `.woff2` fonts read-only at runtime without bundling proprietary assets.
 
 The persistent sidebar automatically loads every canonical top-level Claude
 and Codex chat, grouped by project; subagent and workflow rollouts are an
@@ -333,22 +397,6 @@ agent-archive restore latest /tmp/agentarchive-restore
 
 Do not restore directly over live `~/.claude` or `~/.codex` without inspecting the recovered tree first.
 
-## Off-device backup
-
-The local repository is fully encrypted, but a second repository still needs an external volume or remote object-store destination:
-
-`configure-offsite` is transactional and migrates all historical snapshots by
-default. It initializes a fresh destination with compatible chunker parameters,
-proves the copied inventory, runs a repository check, restores the latest
-sentinel, and only then enables future offsite captures. An interrupted copy is
-safe to rerun. For an external disk:
-
-```bash
-agent-archive configure-offsite /Volumes/EncryptedBackup/agentarchive-restic
-```
-
-`configure-offsite` creates another encrypted restic repository. An optional
-plaintext Google Drive workflow is provided by `scripts/plain_cloud_backup.py`.
-Syncthing can carry rollout and consistent-catalog updates between macOS and
-WSL. These transports have different privacy and recovery properties; see
-[CROSS_DEVICE.md](CROSS_DEVICE.md).
+The local repository is on the same disk as the originals. The folder your devices
+share ([CROSS_DEVICE.md](CROSS_DEVICE.md)) keeps the sessions elsewhere too, but not
+settings or databases.

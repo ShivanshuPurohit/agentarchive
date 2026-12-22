@@ -1,34 +1,30 @@
 """Lossless-enough, bounded transcript projection over authoritative JSONL.
 
 The archive catalog discovers evidence; this module renders a selected raw
-source.  It deliberately stores no transcript text and never exposes opaque
-reasoning ciphertext or signatures.
+source.  It keeps no transcript text, apart from the unpacked copy of an open
+compressed source, and never exposes opaque reasoning ciphertext or signatures.
 """
 
 from __future__ import annotations
 
 import collections
 import bisect
+import contextlib
 import hashlib
 import json
 import os
 import pathlib
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from agentarchive import antigravity
+from agentarchive.common import TRANSCRIPT_SUFFIXES, open_transcript, source_variant
 from transcript_media import MEDIA_TYPES, component_value, descriptors, redact_media_text
 from transcript_usage import UsageIndex
 
 MAX_RECORD = 32 * 1024 * 1024
 PREVIEW_CHARS = 6000
 OPAQUE_KEYS = {"encrypted_content", "signature"}
-# A transcript, and the original Claude Desktop keeps beside one it rewrote on import.
-TRANSCRIPT_SUFFIXES = (".jsonl", ".jsonl.pre-import")
-
-
-def source_variant(relpath: str) -> str:
-    """Name a transcript file's variant: `canonical`, or `pre-import` for the kept original."""
-    return "pre-import" if relpath.endswith(".jsonl.pre-import") else "canonical"
 
 
 def _opaque(value: Any, label: str) -> str:
@@ -88,6 +84,20 @@ def _codex_message_visibility(role: str, text: str, metadata: Any) -> str:
     return "summary"
 
 
+def _call_description(raw: Any) -> str:
+    value = raw
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            return ""
+    if isinstance(value, dict):
+        text = value.get("description") or value.get("toolSummary") or value.get("Description") or ""
+        if isinstance(text, str):
+            return " ".join(text.split())[:240]
+    return ""
+
+
 def _call_title(name: Optional[str], raw: Any) -> str:
     name = str(name or "Tool")
     value = raw
@@ -97,8 +107,11 @@ def _call_title(name: Optional[str], raw: Any) -> str:
         except (TypeError, ValueError):
             value = raw
     if isinstance(value, dict):
-        hint = (value.get("command") or value.get("query") or value.get("pattern")
-                or value.get("file_path") or value.get("path") or value.get("description"))
+        hint = (value.get("command") or value.get("toolSummary") or value.get("CommandLine")
+                or value.get("query") or value.get("Query") or value.get("pattern")
+                or value.get("Pattern") or value.get("file_path") or value.get("path")
+                or value.get("Path") or value.get("TargetFile") or value.get("description")
+                or value.get("Role") or value.get("Prompt"))
     else:
         hint = value
     hint = " ".join(str(hint or "").split())
@@ -143,7 +156,8 @@ def _claude(obj: Dict[str, Any], line: int) -> List[Dict[str, Any]]:
                 raw = block.get("input") or {}
                 out.append(_item(line, i, "tool_component", json_text(raw), role="tool",
                                  visibility="normal", phase="request", call_id=block.get("id"),
-                                 tool_name=block.get("name"), title=_call_title(block.get("name"), raw), **base))
+                                 tool_name=block.get("name"), title=_call_title(block.get("name"), raw),
+                                 description=_call_description(raw), **base))
             elif kind == "fallback":
                 out.append(_item(line, i, "boundary", flatten(block), role="system",
                                  visibility="summary", title="Model fallback", **base))
@@ -275,7 +289,7 @@ def _codex(obj: Dict[str, Any], line: int) -> List[Dict[str, Any]]:
         text = raw if isinstance(raw, str) else json_text(raw or {})
         return [_item(line, 0, "tool_component", text, role="tool", visibility="normal",
                       phase="request", call_id=data.get("call_id"), tool_name=data.get("name"),
-                      title=_call_title(data.get("name"), raw), **base)]
+                      title=_call_title(data.get("name"), raw), description=_call_description(raw), **base)]
     if inner in {"function_call_output", "custom_tool_call_output"}:
         value = data.get("output")
         status = _status_from_output(value)
@@ -292,8 +306,95 @@ def _codex(obj: Dict[str, Any], line: int) -> List[Dict[str, Any]]:
                   title=str(inner or top or "Unknown event"), **base)]
 
 
+def _antigravity_attachments(
+    obj: Dict[str, Any], line: int, start_index: int, role: str, base: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    for item in obj.get("media") or []:
+        if not isinstance(item, dict):
+            continue
+        uri = str(item.get("uri") or "")
+        mime = str(item.get("mime_type") or "")
+        label = pathlib.Path(uri).name or (mime or "Attachment")
+        found.append(
+            _item(line, start_index + len(found), "attachment", f"[{mime or 'media'}]",
+                  role=role, visibility="normal", title=label, **base)
+        )
+    return found
+
+
+def _antigravity(obj: Dict[str, Any], line: int) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    top = str(obj.get("type") or "")
+    ts = obj.get("created_at") or obj.get("timestamp")
+    step_index = obj.get("step_index")
+    event_id = (
+        f"step:{step_index}"
+        if isinstance(step_index, int) and not isinstance(step_index, bool)
+        else None
+    )
+    base = {"timestamp": ts, "model": obj.get("model"), "origin": "durable", "event_id": event_id}
+    if top == "USER_INPUT":
+        cleaned = antigravity.clean_user_text(str(obj.get("content") or ""))
+        media = [item for item in (obj.get("media") or []) if isinstance(item, dict)]
+        if cleaned or not media:
+            out.append(_item(line, 0, "message", cleaned, role="user", visibility="summary", **base))
+        out.extend(_antigravity_attachments(obj, line, len(out), "user", base))
+        return out
+    if top == "PLANNER_RESPONSE":
+        if obj.get("thinking"):
+            out.append(_item(line, len(out), "reasoning", str(obj["thinking"]), role="reasoning",
+                             visibility="thinking", **base))
+        if obj.get("content"):
+            out.append(_item(line, len(out), "message", str(obj["content"]), role="assistant",
+                             visibility="summary", **base))
+        for j, call in enumerate(obj.get("tool_calls") or []):
+            if not isinstance(call, dict):
+                continue
+            raw = (
+                call["args"] if "args" in call
+                else call["arguments"] if "arguments" in call
+                else call.get("input")
+            )
+            call_id = str(
+                call.get("id") or call.get("call_id")
+                or f"ag-step-{step_index if step_index is not None else line}-{j}"
+            )
+            out.append(
+                _item(line, len(out), "tool_component", json_text(raw if raw is not None else {}),
+                      role="tool", visibility="normal", phase="request", call_id=call_id,
+                      tool_name=call.get("name"), title=_call_title(call.get("name"), raw),
+                      description=_call_description(raw), **base)
+            )
+        out.extend(_antigravity_attachments(obj, line, len(out), "assistant", base))
+        return out
+    if top == "GENERIC":
+        text = str(obj.get("content") or "")
+        err = str(obj.get("error") or "")
+        if err and err not in text:
+            text = f"{text}\n{err}".strip()
+        status = "error" if obj.get("status") == "ERROR" or err else "success"
+        out.append(_item(line, 0, "tool_component", text, role="tool", visibility="normal",
+                         phase="result", status=status, **base))
+        out.extend(_antigravity_attachments(obj, line, len(out), "tool", base))
+        return out
+    if top == "SYSTEM_MESSAGE":
+        cleaned, _ = antigravity.clean_system_text(str(obj.get("content") or ""))
+        out.append(_item(line, 0, "boundary", cleaned, role="system", visibility="normal",
+                         title="System message", **base))
+        out.extend(_antigravity_attachments(obj, line, len(out), "system", base))
+        return out
+    return [_item(line, 0, "metadata", json_text(obj), role="system", visibility="verbose",
+                  title=top or "Step", **base)]
+
+
 def normalize_record(harness: str, obj: Dict[str, Any], line: int) -> List[Dict[str, Any]]:
-    items = _claude(obj, line) if harness == "claude" else _codex(obj, line)
+    if harness == "claude":
+        items = _claude(obj, line)
+    elif harness == "antigravity":
+        items = _antigravity(obj, line)
+    else:
+        items = _codex(obj, line)
     for item in items:
         media = descriptors(component_value(harness, obj, item["index"]))
         if media:
@@ -334,7 +435,19 @@ class SourceIndex:
 
     def __post_init__(self) -> None:
         self.path = self.path.resolve()
+        self._text: Optional[BinaryIO] = None
         self._rebuild()
+
+    @contextlib.contextmanager
+    def _open(self) -> Iterator[BinaryIO]:
+        """The transcript's text. A compressed one is unpacked once and kept, or each page would unpack it again."""
+        if self.path.suffix != ".zst":
+            with self.path.open("rb") as handle:
+                yield handle
+            return
+        self._text = self._text or open_transcript(self.path)
+        self._text.seek(0)
+        yield self._text
 
     @property
     def line_count(self) -> int:
@@ -345,7 +458,7 @@ class SourceIndex:
         return f"{self.inode:x}-{self.safe_size:x}-{self.prefix[:12]}"
 
     def _prefix(self) -> str:
-        with self.path.open("rb") as handle:
+        with self._open() as handle:
             return hashlib.sha256(handle.read(65536)).hexdigest()
 
     def _metadata(self, obj: Dict[str, Any], first: bool) -> None:
@@ -359,6 +472,22 @@ class SourceIndex:
                 self.title_custom = str(obj["customTitle"])
             if obj.get("type") == "ai-title" and obj.get("aiTitle"):
                 self.title_ai = str(obj["aiTitle"])
+        elif self.harness == "antigravity":
+            if first:
+                meta = antigravity.conversation_metadata(self.path)
+                self.owner = str(meta.get("conversation_id") or self.path.stem)
+                self.parent = str(meta.get("parent_id") or "")
+                self.root = str(meta.get("root_id") or self.owner)
+                self.cwd = str(meta.get("cwd") or "")
+                self.title_ai = str(meta.get("title") or "")
+            if isinstance(obj.get("model"), str) and obj["model"]:
+                self.model = str(obj["model"])
+            if first and not self.parent and obj.get("type") == "SYSTEM_MESSAGE" and obj.get("step_index") == 0:
+                _, sender = antigravity.clean_system_text(str(obj.get("content") or ""))
+                if sender and sender != self.owner:
+                    self.parent = sender
+                    if not self.root or self.root == self.owner:
+                        self.root = sender
         elif first:
             payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
             self.owner = str(payload.get("id") or self.path.stem)
@@ -383,6 +512,18 @@ class SourceIndex:
         self._metadata(obj, line == 1)
         canonical = False
         components = normalize_record(self.harness, obj, line)
+        if self.harness == "antigravity":
+            step_type = str(obj.get("type") or "")
+            if step_type == "PLANNER_RESPONSE":
+                self._pending_calls = collections.deque(
+                    str(c["call_id"]) for c in components if c.get("phase") == "request" and c.get("call_id")
+                )
+            elif step_type == "GENERIC":
+                for component in components:
+                    if component.get("phase") == "result" and not component.get("call_id") and self._pending_calls:
+                        cid = self._pending_calls.popleft()
+                        component["call_id"] = cid
+                        self._synthetic_call_ids[(line, int(component["index"]))] = cid
         self.usage.consume(self.harness, obj, line, components, self.model)
         for component in components:
             key = (line, int(component["index"]))
@@ -429,13 +570,16 @@ class SourceIndex:
         self.usage = UsageIndex()
         self.offsets, self.lengths = [0], [0]
         self.calls, self.component_calls, self.call_ids, self.active_calls = collections.defaultdict(list), {}, {}, {}
+        self._pending_calls: "collections.deque[str]" = collections.deque()
+        self._synthetic_call_ids: Dict[Tuple[int, int], str] = {}
         self.durable, self.streams, self.mirrors = collections.defaultdict(list), [], set()
         self.duplicates, self.seen_events = set(), {}
         self.canonical_lines, self.canonical_line_set = [], set()
         self.parse_errors = 0
+        self._text = None
         stat = self.path.stat()
         self.prefix = self._prefix()
-        with self.path.open("rb") as handle:
+        with self._open() as handle:
             line = 0
             while raw := handle.readline():
                 if not raw.endswith((b"\n", b"\r")):
@@ -447,6 +591,8 @@ class SourceIndex:
 
     def refresh(self) -> None:
         stat = self.path.stat()
+        if self.path.suffix == ".zst" and stat.st_ino == self.inode and stat.st_mtime_ns == self.mtime_ns:
+            return
         prefix = self._prefix()
         if stat.st_ino != self.inode or stat.st_size < self.safe_size or prefix != self.prefix:
             self._rebuild()
@@ -467,7 +613,7 @@ class SourceIndex:
 
     def records(self, lines: Iterable[int]) -> Dict[int, Dict[str, Any]]:
         result: Dict[int, Dict[str, Any]] = {}
-        with self.path.open("rb") as handle:
+        with self._open() as handle:
             for line in sorted(set(n for n in lines if 1 <= n <= self.line_count)):
                 handle.seek(self.offsets[line])
                 raw = handle.read(self.lengths[line])
@@ -485,6 +631,8 @@ class SourceIndex:
                           visibility="verbose", title="Parse error")]
         items = normalize_record(self.harness, obj, line)
         for item in items:
+            if (line, int(item["index"])) in self._synthetic_call_ids:
+                item["call_id"] = self._synthetic_call_ids[(line, int(item["index"]))]
             if (line, int(item["index"])) in self.mirrors:
                 item["visibility"] = "verbose"
                 item["mirror"] = True
@@ -500,6 +648,9 @@ class SourceIndex:
         obj = self.records([line]).get(line) or {}
         if self.harness == "claude":
             event_id = str(obj.get("uuid") or "")
+        elif self.harness == "antigravity":
+            step_idx = obj.get("step_index")
+            event_id = f"step:{step_idx}" if isinstance(step_idx, int) and not isinstance(step_idx, bool) else ""
         else:
             payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
             event_id = str(payload.get("id") or "")
@@ -587,6 +738,7 @@ def transcript_page(index: SourceIndex, start: int, limit: int, focus: int = 0) 
                                "duplicate": duplicate, "call_id": index.call_ids.get(group_id, group_id),
                                "title": (request or group_parts[0] if group_parts else {}).get("title")
                                         or (request or {}).get("tool_name") or "Tool call",
+                               "description": (request or {}).get("description") or "",
                                "tool_name": (request or {}).get("tool_name"), "status": status,
                                "components": group_parts})
     components.sort(key=lambda item: (int(item["line"]), int(item["index"])))

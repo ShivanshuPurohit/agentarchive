@@ -1,15 +1,13 @@
 # Development
 
-The capture service targets macOS; the portable query runtime also supports
-Linux/WSL. Python 3.9+ and SQLite with FTS5 are required. Backup operations use
-Restic and the macOS Keychain. Building the viewer requires Node.js 22.12+.
+AgentArchive runs on macOS and Linux/WSL. Python 3.9+, SQLite with FTS5 and
+restic 0.19+ are required. The viewer uses zero-dependency HTML, CSS, and
+vanilla JavaScript directly under `agentarchive/web/` (no npm build step).
 
 ```sh
 uv sync --locked
-npm --prefix viewer ci
-npm --prefix viewer run build
 uv run python -m unittest discover -s tests
-npm --prefix viewer test
+node --test tests/test_viewer_frontend.mjs
 uv run python tests/serve_viewer_fixture.py
 ```
 

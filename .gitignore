@@ -28,8 +28,7 @@ indexes/
 manifests/
 audits/
 
-# Local reference assets and generated viewer builds.
+# Local reference assets.
 viewer/node_modules/
 viewer/dist/
 viewer/vendor/
-agentarchive/web/

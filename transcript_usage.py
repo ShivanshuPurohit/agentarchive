@@ -90,7 +90,7 @@ class UsageIndex:
             self.user_ids.add(event_id)
             prompt = users[0].get("text", "Attachment").split("## My request:")[-1]
             self.turns.append({"line": line, "title": " ".join(prompt.split())[:140],
-                               "timestamp": obj.get("timestamp"), "prompt": True})
+                               "timestamp": obj.get("timestamp") or obj.get("created_at"), "prompt": True})
         for component in components:
             if component.get("phase") == "request":
                 identity = component.get("call_id") or (line, component["index"])
@@ -98,7 +98,104 @@ class UsageIndex:
                     self.tool_ids.add(identity)
                     self.tools.append({"line": line, "name": component.get("tool_name"),
                                        "timestamp": component.get("timestamp"), "ownership": ownership})
-        if harness == "claude":
+        if harness == "antigravity":
+            if obj.get("type") != "PLANNER_RESPONSE":
+                return
+            uncached = number(obj.get("input_tokens"))
+            cached = number(obj.get("cache_read_tokens"))
+            written = number(obj.get("cache_write_tokens", obj.get("cache_creation_tokens")))
+            output = number(obj.get("output_tokens"))
+            reasoning = number(obj.get("reasoning_tokens", obj.get("thinking_tokens", obj.get("thoughts_tokens"))))
+            if all(v is None for v in (uncached, cached, written, output, reasoning)):
+                return
+            step_idx = obj.get("step_index")
+            identity = (
+                f"step:{step_idx}"
+                if isinstance(step_idx, int) and not isinstance(step_idx, bool)
+                else f"usage:{line}"
+            )
+            if identity in self.by_id:
+                return
+            # Antigravity reports uncached input_tokens disjoint from cache_read_tokens.
+            total_input = (
+                uncached + cached + (written or 0)
+                if uncached is not None and cached is not None
+                else None
+            )
+            normalized = {
+                "input_tokens": total_input,
+                "cached_input_tokens": cached,
+                "cache_write_input_tokens": written,
+                "output_tokens": output,
+                "reasoning_output_tokens": reasoning,
+            }
+            step = {
+                "line": line,
+                "timestamp": obj.get("created_at") or obj.get("timestamp"),
+                "model": obj.get("model") or model,
+                "identity": identity,
+                "basis": "planner response usage",
+                "server_iterations": None,
+                **counts(normalized, harness),
+            }
+        elif harness == "kimi":
+            if obj.get("type") != "usage.record":
+                return
+            raw = obj.get("usage") or {}
+            if not isinstance(raw, dict) or not raw:
+                return
+            normalized = {
+                "input_tokens": raw.get("inputOther"),
+                "cached_input_tokens": raw.get("inputCacheRead"),
+                "cache_write_input_tokens": raw.get("inputCacheCreation"),
+                "output_tokens": raw.get("output"),
+            }
+            recorded = obj.get("time")
+            timestamp = None
+            if isinstance(recorded, (int, float)) and not isinstance(recorded, bool):
+                try:
+                    timestamp = dt.datetime.fromtimestamp(
+                        recorded / 1_000, dt.timezone.utc
+                    ).isoformat().replace("+00:00", "Z")
+                except (OverflowError, OSError, ValueError):
+                    timestamp = None
+            identity = f"usage:{line}"
+            step = {"line": line, "timestamp": timestamp,
+                    "model": obj.get("model") or model,
+                    "identity": identity, "basis": "model usage record",
+                    "server_iterations": None, **counts(normalized, harness)}
+        elif harness == "muse":
+            event = payload.get("event") if isinstance(payload, dict) else None
+            if payload.get("kind") != "run" or not isinstance(event, dict) \
+                    or event.get("kind") != "model_completed":
+                return
+            raw = event.get("usage") or {}
+            if not isinstance(raw, dict) or not raw:
+                return
+            identity = f"usage:{line}"
+            if identity in self.by_id:
+                return
+            normalized = {
+                "input_tokens": raw.get("input_tokens"),
+                "cached_input_tokens": raw.get("cached_tokens", raw.get("cache_read_tokens")),
+                "cache_write_input_tokens": raw.get("cache_write_tokens"),
+                "output_tokens": raw.get("output_tokens"),
+                "reasoning_output_tokens": raw.get("reasoning_tokens"),
+            }
+            recorded = obj.get("recorded_at")
+            timestamp = None
+            if isinstance(recorded, (int, float)) and not isinstance(recorded, bool):
+                try:
+                    timestamp = dt.datetime.fromtimestamp(
+                        recorded / 1_000_000, dt.timezone.utc
+                    ).isoformat().replace("+00:00", "Z")
+                except (OverflowError, OSError, ValueError):
+                    timestamp = None
+            step = {"line": line, "timestamp": timestamp,
+                    "model": event.get("model") or model,
+                    "identity": identity, "basis": "model completion usage",
+                    "server_iterations": None, **counts(normalized, harness)}
+        elif harness == "claude":
             message = obj.get("message") or {}
             if obj.get("type") != "assistant":
                 return

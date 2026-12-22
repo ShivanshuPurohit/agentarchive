@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import pathlib
+import shlex
 import shutil
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from . import common as utils
-from .common import DEFAULT_STATE, HOME, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, LABEL_CAPTURE, LABEL_VERIFY
+from .common import DEFAULT_STATE, HOME, KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE, LABEL_CAPTURE, LABEL_VERIFY, MACOS
 
 
 def default_config(state: pathlib.Path = DEFAULT_STATE) -> Dict[str, Any]:
@@ -21,8 +22,8 @@ def default_config(state: pathlib.Path = DEFAULT_STATE) -> Dict[str, Any]:
         "launchd_labels": {"capture": LABEL_CAPTURE, "verify": LABEL_VERIFY},
         "local_repository": str(state / "repository"),
         "password_command": (
-            f"/usr/bin/security find-generic-password -a {KEYCHAIN_ACCOUNT} "
-            f"-s {KEYCHAIN_SERVICE} -w"
+            f"/usr/bin/security find-generic-password -a {KEYCHAIN_ACCOUNT} -s {KEYCHAIN_SERVICE} -w"
+            if MACOS else f"cat {shlex.quote(str(state / 'repository-password'))}"
         ),
         "capture_schedule": {"Hour": 12, "Minute": 15},
         "require_ac_power": False,
@@ -110,6 +111,51 @@ def default_config(state: pathlib.Path = DEFAULT_STATE) -> Dict[str, Any]:
                 ],
                 "legacy_cutoff_utc": "",
             },
+            "pi": {
+                "root": str(HOME / ".pi" / "agent"),
+                "paths": ["sessions"],
+                "excluded": ["credentials, configuration, and runtime caches"],
+                "sqlite": [],
+                "legacy_cutoff_utc": "",
+            },
+            "muse": {
+                "root": str(HOME / ".local" / "share" / "muse"),
+                "paths": ["sessions", "tui-history.jsonl", "skills"],
+                "excluded": [
+                    "auth and credential material under ~/.config/muse",
+                    "runtime daemon sockets, leases, and live session-registry locks",
+                    "plugins cache and local-tracing bootstrap logs",
+                ],
+                "sqlite": ["session-index.db"],
+                "legacy_cutoff_utc": "",
+            },
+            "kimi": {
+                "root": str(HOME / ".kimi-code"),
+                "paths": ["sessions"],
+                "excluded": ["credentials, configuration, and runtime state outside session storage"],
+                "sqlite": [],
+                "legacy_cutoff_utc": "",
+            },
+            "antigravity": {
+                "root": str(HOME / ".gemini"),
+                "paths": [
+                    "antigravity/brain",
+                    "antigravity/annotations",
+                    "antigravity-cli/brain",
+                    "antigravity-cli/annotations",
+                    "antigravity-cli/history.jsonl",
+                ],
+                "excluded": [
+                    "OAuth credentials, account state, and settings under ~/.gemini",
+                    "per-conversation binary SQLite stores under conversations/",
+                    "caches, daemon sockets, updater, presence, crash dumps, and runtime logs",
+                ],
+                "sqlite": [
+                    "antigravity/conversation_summaries.db",
+                    "antigravity-cli/conversation_summaries.db",
+                ],
+                "legacy_cutoff_utc": "",
+            },
         },
         "legacy_workspaces": [],
         "legacy_indexes": [],
@@ -131,6 +177,27 @@ def load_config(path: pathlib.Path) -> Dict[str, Any]:
 
 def state_root(config: Dict[str, Any]) -> pathlib.Path:
     return pathlib.Path(config["state_root"]).expanduser().resolve()
+
+
+def raw_path(config: Dict[str, Any], harness: str, relpath: str) -> pathlib.Path:
+    """The file behind an indexed transcript: this device's own, or its copy pulled from another device."""
+    pulled = relpath.startswith("devices/")
+    path = pathlib.Path(config["state_root"] if pulled else config["sources"][harness]["root"]).expanduser() / relpath
+    packed = path.with_name(f"{path.name}.zst")
+    return packed if harness == "codex" and not path.exists() and packed.exists() else path
+
+
+def raw_coordinate(config: Dict[str, Any], path: pathlib.Path) -> Optional[Tuple[str, str]]:
+    """The harness and indexed path of a transcript file: the inverse of raw_path."""
+    roots = [(harness, pathlib.Path(source["root"]).expanduser().resolve()) for harness, source in config["sources"].items()]
+    state = state_root(config)
+    pulled = path.relative_to(state).parts if state / "devices" in path.parents else ()
+    if len(pulled) > 4:  # devices/DEVICE/data/HARNESS/...
+        roots.insert(0, (pulled[3], state))
+    for harness, root in roots:
+        if root in path.parents:
+            return harness, utils.transcript_relpath(path.relative_to(root).as_posix())
+    return None
 
 
 def launchd_labels(config: Dict[str, Any]) -> Tuple[str, str]:

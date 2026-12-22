@@ -68,13 +68,6 @@ def plan(conn: sqlite3.Connection, live: Dict[str, str]) -> Tuple[List[Dict[str,
     return held, lost
 
 
-def restore(config: Dict[str, Any], snapshot: str, paths: List[str], target: pathlib.Path) -> None:
-    """Restore the named files of one snapshot under `target`, each at its snapshot path."""
-    includes = target / "include.txt"
-    includes.write_text("".join(path + "\n" for path in paths), encoding="utf-8")
-    storage.restic(config, ["restore", snapshot, "--target", str(target), "--include-file", str(includes)])
-
-
 def read_receipts(harness: str, relative: str, path: pathlib.Path) -> Tuple[UsageIndex, Optional[str]]:
     """One transcript's receipts and the session they belong to, read as the indexer reads a live file."""
     usage = UsageIndex()
@@ -119,7 +112,7 @@ def backfill(config: Dict[str, Any], conn: sqlite3.Connection, dry_run: bool = F
         by_snapshot.setdefault(item["snapshot"], []).append(item)
     for snapshot, items in by_snapshot.items():
         with tempfile.TemporaryDirectory(prefix="receipts-", dir=str(state_root(config))) as scratch:
-            restore(config, snapshot, [item["path"] for item in items], pathlib.Path(scratch))
+            storage.restore_files(config, snapshot, [item["path"] for item in items], pathlib.Path(scratch))
             with conn:
                 for item in items:
                     restored = pathlib.Path(scratch) / item["path"].lstrip("/")
@@ -131,7 +124,7 @@ def backfill(config: Dict[str, Any], conn: sqlite3.Connection, dry_run: bool = F
                         result["excluded"] += 1
                     else:
                         usage, session_id = read_receipts(item["harness"], item["relpath"], restored)
-                        result["model_calls_added"] += write_receipts(conn, *key, session_id, usage, True)
+                        result["model_calls_added"] += write_receipts(conn, *key, session_id, usage.steps, True)
                         result["files_backfilled"] += 1
                     conn.execute(
                         "UPDATE indexed_files SET usage_version=? WHERE harness=? AND relpath=?",

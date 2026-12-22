@@ -14,7 +14,11 @@ import json
 import pathlib
 import re
 import sqlite3
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
+
+from agentarchive.common import (
+    open_transcript, parallel, transcript_relpath, transcript_stat, transcript_unchanged,
+)
 
 
 UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
@@ -77,39 +81,32 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
-def _prefix_sha256(path: pathlib.Path, amount: int = 65536) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        digest.update(handle.read(amount))
-    return digest.hexdigest()
-
-
 def _fallback_session_id(relpath: str) -> str:
     matches = UUID_RE.findall(relpath)
     return matches[-1].lower() if matches else pathlib.Path(relpath).stem
 
 
-def _owner_identity(path: pathlib.Path, relpath: str) -> Tuple[str, Optional[str]]:
+def _owner_identity(handle: BinaryIO, relpath: str) -> Tuple[str, Optional[str]]:
     """Return the file owner from its first header, never an embedded parent header."""
     fallback = _fallback_session_id(relpath)
-    with path.open("rb") as handle:
-        for raw in handle:
-            if not raw.strip():
-                continue
-            try:
-                obj = json.loads(raw)
-            except Exception:
-                return fallback, None
-            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-            if obj.get("type") == "session_meta":
-                value = payload.get("id")
-                owner = value.lower() if isinstance(value, str) and UUID_RE.fullmatch(value) else fallback
-                parent = payload.get("parent_thread_id") or payload.get("forked_from_id")
-                return owner, parent if isinstance(parent, str) else None
-            value = obj.get("id")
-            if isinstance(value, str) and UUID_RE.fullmatch(value):
-                return value.lower(), None
+    handle.seek(0)
+    for raw in handle:
+        if not raw.strip():
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
             return fallback, None
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if obj.get("type") == "session_meta":
+            value = payload.get("id")
+            owner = value.lower() if isinstance(value, str) and UUID_RE.fullmatch(value) else fallback
+            parent = payload.get("parent_thread_id") or payload.get("forked_from_id")
+            return owner, parent if isinstance(parent, str) else None
+        value = obj.get("id")
+        if isinstance(value, str) and UUID_RE.fullmatch(value):
+            return value.lower(), None
+        return fallback, None
     return fallback, None
 
 
@@ -175,95 +172,134 @@ def _scan_files(stage: pathlib.Path) -> Iterator[Tuple[pathlib.Path, str]]:
         base = root / subdir
         if not base.is_dir():
             continue
-        for path in sorted(base.rglob("*.jsonl")):
+        for path in sorted((*base.rglob("*.jsonl"), *base.rglob("*.jsonl.zst"))):
             if path.is_file() and ".sync-conflict-" not in path.name:
-                yield path, path.relative_to(root).as_posix()
+                yield path, transcript_relpath(path.relative_to(root).as_posix())
 
 
-def _payload_id(conn: sqlite3.Connection, text: str) -> Tuple[int, bool]:
-    digest = _sha256_text(text)
-    cursor = conn.execute(
-        "INSERT OR IGNORE INTO reasoning_payloads(text_sha256,text) VALUES(?,?)",
-        (digest, text),
-    )
-    row = conn.execute(
-        "SELECT payload_id FROM reasoning_payloads WHERE text_sha256=?", (digest,)
-    ).fetchone()
-    return int(row[0]), cursor.rowcount == 1
+def scan_rollout(task: Tuple[pathlib.Path, str, Any, Optional[Tuple[str, int, int]]]) -> Optional[Dict[str, Any]]:
+    """Read one rollout's new reasoning into rows. It never sees the catalog, so any process can run it."""
+    path, relpath, info, prior = task
+    try:
+        info = transcript_stat(path, info)
+        handle = open_transcript(path)
+    except OSError:  # The main index already reported it; the next run retries.
+        return None
+    with handle:
+        prefix = hashlib.sha256(handle.read(65536)).hexdigest()
+        owner, _parent = _owner_identity(handle, relpath)
+        resumed = prior is not None and prior[0] == prefix and info.st_size >= prior[1]
+        offset, line_no = prior[1:] if resumed else (0, 0)
+        handle.seek(offset)
+        payloads: Dict[str, str] = {}
+        occurrences: List[Tuple[int, Optional[str], str, str]] = []
+        opaque_items = opaque_bytes = 0
+        for raw in handle:
+            if not raw.endswith(b"\n"):
+                break  # Still being written: the next capture reads the whole line.
+            offset += len(raw)
+            line_no += 1
+            # Decode only lines that can name a reasoning type, spelled plainly or with escapes.
+            if b"reasoning" not in raw and b"\\u00" not in raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            entries, encrypted_bytes = extract_reasoning(obj)
+            opaque_items += encrypted_bytes > 0
+            opaque_bytes += encrypted_bytes
+            for kind, text, timestamp in entries:
+                digest = _sha256_text(text)
+                payloads[digest] = text
+                occurrences.append((line_no, timestamp, kind, digest))
+    return {
+        "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns, "prefix_sha256": prefix, "resumed": resumed,
+        "byte_offset": offset, "line_no": line_no, "owner": owner, "opaque_items": opaque_items,
+        "opaque_bytes": opaque_bytes, "payloads": payloads, "occurrences": occurrences,
+    }
 
 
-def index_stage(conn: sqlite3.Connection, stage: pathlib.Path, capture_id: str) -> Dict[str, int]:
-    """Incrementally index Codex readable reasoning from one capture stage."""
+def index_stage(
+    conn: sqlite3.Connection,
+    stage: pathlib.Path,
+    capture_id: str,
+    *,
+    stage_entries: Optional[Sequence[Tuple[str, str, str, Any]]] = None,
+    device: str = "",
+) -> Dict[str, int]:
+    """Incrementally index Codex readable reasoning from a capture stage, or what another device shared."""
     ensure_schema(conn)
     stats = {
         "files": 0, "indexed": 0, "updated": 0, "skipped": 0,
         "payloads": 0, "occurrences": 0, "opaque_items": 0, "opaque_bytes": 0,
     }
-    for path, relpath in _scan_files(stage):
+    prior_rows = {
+        str(row["relpath"]): row
+        for row in conn.execute("SELECT * FROM reasoning_scan_state WHERE harness='codex'")
+    }
+    home = f"devices/{device}/data/codex/" if device else ""
+    if stage_entries is not None:
+        import stat as _stat
+        sessions_list: List[Tuple[pathlib.Path, str, Any]] = []
+        archived_list: List[Tuple[pathlib.Path, str, Any]] = []
+        for folder, relpath, full_path, info in stage_entries:
+            if folder != "codex" or _stat.S_ISDIR(info.st_mode):
+                continue
+            if not relpath.endswith((".jsonl", ".jsonl.zst")) or ".sync-conflict-" in relpath.rsplit("/", 1)[-1]:
+                continue
+            if relpath.startswith("sessions/"):
+                target = sessions_list
+            elif relpath.startswith("archived_sessions/"):
+                target = archived_list
+            else:
+                continue
+            p = pathlib.Path(full_path)
+            if _stat.S_ISLNK(info.st_mode):
+                try:
+                    info = p.stat()
+                except OSError:
+                    continue
+                if not _stat.S_ISREG(info.st_mode):
+                    continue
+            elif not _stat.S_ISREG(info.st_mode):
+                continue
+            target.append((p, home + transcript_relpath(relpath), info))
+        scan_iter = sessions_list + archived_list
+    else:
+        scan_iter = [(p, home + rel, None) for p, rel in _scan_files(stage)]
+    pending = []
+    for path, relpath, pre_info in scan_iter:
         stats["files"] += 1
-        info = path.stat()
-        prefix = _prefix_sha256(path)
-        prior = conn.execute(
-            "SELECT * FROM reasoning_scan_state WHERE harness='codex' AND relpath=?",
-            (relpath,),
-        ).fetchone()
-        if prior and prior["size_bytes"] == info.st_size and prior["mtime_ns"] == info.st_mtime_ns:
+        info = pre_info if pre_info is not None else path.stat()
+        prior = prior_rows.get(relpath)
+        if prior and transcript_unchanged(path, info, prior["size_bytes"], prior["mtime_ns"]):
             stats["skipped"] += 1
             continue
-
-        owner, _parent = _owner_identity(path, relpath)
-        offset = 0
-        line_no = 0
-        opaque_items = 0
-        opaque_bytes = 0
-        if prior and prior["prefix_sha256"] == prefix and info.st_size >= prior["byte_offset"]:
-            offset = int(prior["byte_offset"])
-            line_no = int(prior["line_no"])
-            opaque_items = int(prior["opaque_items"])
-            opaque_bytes = int(prior["opaque_bytes"])
-            stats["updated"] += 1
-        else:
-            stats["indexed"] += 1
-
-        safe_offset = offset
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            while True:
-                line_start = handle.tell()
-                raw = handle.readline()
-                if not raw:
-                    break
-                if not raw.endswith(b"\n"):
-                    safe_offset = line_start
-                    break
-                safe_offset = handle.tell()
-                line_no += 1
-                try:
-                    obj = json.loads(raw)
-                except Exception:
-                    continue
-                if not isinstance(obj, dict):
-                    continue
-                entries, encrypted_bytes = extract_reasoning(obj)
-                if encrypted_bytes:
-                    opaque_items += 1
-                    opaque_bytes += encrypted_bytes
-                    stats["opaque_items"] += 1
-                    stats["opaque_bytes"] += encrypted_bytes
-                for kind, text, timestamp in entries:
-                    payload_id, created = _payload_id(conn, text)
-                    stats["payloads"] += int(created)
-                    cursor = conn.execute(
-                        """
-                        INSERT OR IGNORE INTO reasoning_occurrences(
-                            payload_id,harness,session_id,source_relpath,line_no,
-                            timestamp,kind,capture_id
-                        ) VALUES(?,'codex',?,?,?,?,?,?)
-                        """,
-                        (payload_id, owner, relpath, line_no, timestamp, kind, capture_id),
-                    )
-                    stats["occurrences"] += int(cursor.rowcount == 1)
-
+        pending.append((path, relpath, info, prior and (
+            prior["prefix_sha256"], int(prior["byte_offset"]), int(prior["line_no"]))))
+    backlog = sum(max(0, info.st_size - (prior[1] if prior else 0)) for _, _, info, prior in pending)
+    for (_, relpath, _, _), scan in zip(pending, parallel(scan_rollout, pending, backlog)):
+        if scan is None:
+            continue
+        stats["updated" if scan["resumed"] else "indexed"] += 1
+        stats["opaque_items"] += scan["opaque_items"]
+        stats["opaque_bytes"] += scan["opaque_bytes"]
+        stats["payloads"] += max(0, conn.executemany(
+            "INSERT OR IGNORE INTO reasoning_payloads(text_sha256,text) VALUES(?,?)", scan["payloads"].items(),
+        ).rowcount)
+        stats["occurrences"] += max(0, conn.executemany(
+            """
+            INSERT OR IGNORE INTO reasoning_occurrences(
+                payload_id,harness,session_id,source_relpath,line_no,timestamp,kind,capture_id
+            ) SELECT payload_id,'codex',?,?,?,?,?,? FROM reasoning_payloads WHERE text_sha256=?
+            """,
+            [(scan["owner"], relpath, line_no, timestamp, kind, capture_id, digest)
+             for line_no, timestamp, kind, digest in scan["occurrences"]],
+        ).rowcount)
+        before = prior_rows[relpath] if scan["resumed"] else {"opaque_items": 0, "opaque_bytes": 0}
         conn.execute(
             """
             INSERT INTO reasoning_scan_state(
@@ -279,8 +315,9 @@ def index_stage(conn: sqlite3.Connection, stage: pathlib.Path, capture_id: str) 
                 last_capture=excluded.last_capture
             """,
             (
-                relpath, info.st_size, info.st_mtime_ns, safe_offset, line_no, prefix,
-                owner, opaque_items, opaque_bytes, capture_id,
+                relpath, scan["size_bytes"], scan["mtime_ns"], scan["byte_offset"], scan["line_no"],
+                scan["prefix_sha256"], scan["owner"], int(before["opaque_items"]) + scan["opaque_items"],
+                int(before["opaque_bytes"]) + scan["opaque_bytes"], capture_id,
             ),
         )
     return stats

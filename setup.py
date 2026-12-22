@@ -8,7 +8,7 @@ from setuptools.command.sdist import sdist
 
 def require_viewer():
     if not Path("agentarchive/web/index.html").is_file():
-        raise RuntimeError("Build the viewer first: npm --prefix viewer ci && npm --prefix viewer run build")
+        raise RuntimeError("Missing viewer assets under agentarchive/web/index.html")
 
 
 class Build(build_py):

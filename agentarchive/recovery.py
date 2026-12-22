@@ -308,55 +308,16 @@ def recover_incomplete_stages(
                 f"refusing to clean {stage}: recovered snapshot {local_snapshot} "
                 f"failed its restore-sentinel test: {sentinel_detail}"
             )
-        offsite_snapshot = (
-            str(prior["offsite_snapshot"])
-            if resuming and prior["offsite_snapshot"]
-            else None
-        )
-        offsite_error = None
-        offsite = config.get("offsite") or {}
-        if offsite.get("enabled") and not offsite_snapshot:
-            try:
-                storage.ensure_repository(config, offsite=True)
-                offsite_snapshot = storage.backup_stage(
-                    config,
-                    stage,
-                    stage.name,
-                    offsite=True,
-                )
-                offsite_ok, detail = storage.verify_snapshot_sentinel(
-                    config,
-                    offsite_snapshot,
-                    stage.name,
-                    manifest_digest,
-                    offsite=True,
-                )
-                if not offsite_ok:
-                    raise RuntimeError(detail)
-            except Exception as exc:
-                offsite_error = repr(exc)
-                offsite_snapshot = None
         after_backup = staging_audit.audit_incomplete_stage(stage, by_path, by_content)
         if after_backup["data_fingerprint"] != audit["data_fingerprint"]:
             raise RuntimeError(
                 f"refusing to clean {stage}: its data changed while it was being archived"
             )
         warnings = list(audit.get("warnings") or [])
-        if offsite_error:
-            warnings.append(f"offsite recovery backup failed: {offsite_error}")
         if resuming:
             conn.execute(
-                """
-                UPDATE captures SET finished_utc=?,restic_snapshot=?,
-                    offsite_snapshot=?,warnings_json=? WHERE capture_id=?
-                """,
-                (
-                    utils.utc_now(),
-                    local_snapshot,
-                    offsite_snapshot,
-                    json.dumps(warnings),
-                    stage.name,
-                ),
+                "UPDATE captures SET finished_utc=?,restic_snapshot=?,warnings_json=? WHERE capture_id=?",
+                (utils.utc_now(), local_snapshot, json.dumps(warnings), stage.name),
             )
             conn.commit()
         else:
@@ -365,7 +326,7 @@ def recover_incomplete_stages(
             conn.execute(
                 """
                 UPDATE captures SET finished_utc=?,status='orphan_recovery_pending_cleanup',
-                    restic_snapshot=?,offsite_snapshot=?,file_count=?,logical_bytes=?,
+                    restic_snapshot=?,file_count=?,logical_bytes=?,
                     new_files=?,changed_files=?,unchanged_files=?,deleted_files=0,
                     manifest_sha256=?,warnings_json=?,error=?
                 WHERE capture_id=?
@@ -373,7 +334,6 @@ def recover_incomplete_stages(
                 (
                     utils.utc_now(),
                     local_snapshot,
-                    offsite_snapshot,
                     audit["counts"].get("file_entries", 0),
                     audit["bytes"].get("file_entries", 0),
                     audit["counts"].get("not_in_durable_snapshot", 0),
@@ -395,8 +355,6 @@ def recover_incomplete_stages(
                 "audit": audit,
                 "manifest_sha256": manifest_digest,
                 "local_snapshot": local_snapshot,
-                "offsite_snapshot": offsite_snapshot,
-                "offsite_error": offsite_error,
                 "audit_path": str(destination),
             }
         )
@@ -437,14 +395,9 @@ def recover_incomplete_stages(
             raise RuntimeError(f"staging quarantine path already exists: {quarantine}")
         os.replace(stage, quarantine)
         shutil.rmtree(quarantine)
-        final_status = (
-            "recovered_orphan_offsite_failed"
-            if item["offsite_error"]
-            else "recovered_orphan"
-        )
         conn.execute(
-            "UPDATE captures SET finished_utc=?,status=? WHERE capture_id=?",
-            (utils.utc_now(), final_status, stage.name),
+            "UPDATE captures SET finished_utc=?,status='recovered_orphan' WHERE capture_id=?",
+            (utils.utc_now(), stage.name),
         )
         conn.commit()
         deleted.append(stage.name)
@@ -454,7 +407,6 @@ def recover_incomplete_stages(
             {
                 "stage_id": item["stage"].name,
                 "restic_snapshot": item["local_snapshot"],
-                "offsite_snapshot": item["offsite_snapshot"],
                 "manifest_sha256": item["manifest_sha256"],
                 "data_fingerprint": item["audit"]["data_fingerprint"],
                 "audit_path": item["audit_path"],

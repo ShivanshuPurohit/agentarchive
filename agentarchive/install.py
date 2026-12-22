@@ -16,7 +16,9 @@ from .common import DEFAULT_SOURCE_ROOT
 
 def merge_claude_hook(config: Dict[str, Any], installed: pathlib.Path, config_path: pathlib.Path) -> None:
     settings = pathlib.Path(config["sources"]["claude"]["root"]) / "settings.json"
-    value = utils.read_json(settings)
+    if not settings.parent.is_dir():
+        return  # Claude Code has never run here.
+    value = utils.read_json(settings, {})
     if not isinstance(value, dict):
         raise RuntimeError(f"Claude settings are not valid JSON: {settings}")
     cleanup = value.get("cleanupPeriodDays")
@@ -45,10 +47,11 @@ def merge_claude_hook(config: Dict[str, Any], installed: pathlib.Path, config_pa
                 ]
             }
         )
-    backup = configuration.state_root(config) / "settings-backups" / f"claude-settings-{utils.capture_id()}.json"
-    backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    shutil.copy2(settings, backup)
-    os.chmod(backup, 0o600)
+    if settings.exists():
+        backup = configuration.state_root(config) / "settings-backups" / f"claude-settings-{utils.capture_id()}.json"
+        backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copy2(settings, backup)
+        os.chmod(backup, 0o600)
     utils.write_json(settings, value, 0o600)
 
 
@@ -89,6 +92,8 @@ def launch_plists(config: Dict[str, Any], installed: pathlib.Path, config_path: 
 
 
 def install(config_path: pathlib.Path, activate: bool = False) -> Dict[str, Any]:
+    if activate and not utils.MACOS:
+        raise RuntimeError("--activate schedules captures through launchd, which only macOS has; run backup by hand or from cron")
     if config_path.exists():
         config = configuration.load_config(config_path)
         # Migrate the short-lived hourly prototype without overwriting any
@@ -107,7 +112,7 @@ def install(config_path: pathlib.Path, activate: bool = False) -> Dict[str, Any]
         if "CLAUDE.md" not in claude_paths:
             claude_paths.append("CLAUDE.md")
         for harness, definition in defaults["sources"].items():
-            configured = config.setdefault("sources", {}).setdefault(harness, {})
+            configured = config.setdefault("sources", {}).setdefault(harness, definition)
             configured_sqlite = configured.setdefault("sqlite", [])
             for relative in definition.get("sqlite", []):
                 if relative not in configured_sqlite:
@@ -125,15 +130,6 @@ def install(config_path: pathlib.Path, activate: bool = False) -> Dict[str, Any]
     installed = state / "bin" / "agent-archive"
     source_root = DEFAULT_SOURCE_ROOT
     runtime.copy_runtime(source_root, state / "bin")
-    portable_exporter = state / "bin" / "export-portable-state"
-    portable_source = source_root / "agentarchive" / "portable.py"
-    if not portable_source.is_file():
-        portable_source = source_root / "scripts" / "export_portable_state.py"
-    if not portable_source.is_file():
-        portable_source = source_root / "export-portable-state"
-    if portable_source.resolve() != portable_exporter.resolve():
-        shutil.copy2(portable_source, portable_exporter)
-    os.chmod(portable_exporter, 0o700)
     source_readme = source_root / "README.md"
     if source_readme.is_file():
         shutil.copy2(source_readme, state / "README.md")
@@ -151,7 +147,7 @@ def install(config_path: pathlib.Path, activate: bool = False) -> Dict[str, Any]
         reports.render_start_here(config, conn)
     conn.close()
     merge_claude_hook(config, installed, config_path)
-    plists = launch_plists(config, installed, config_path)
+    plists = launch_plists(config, installed, config_path) if utils.MACOS else []
     result = {
         "installed": str(installed),
         "config": str(config_path),

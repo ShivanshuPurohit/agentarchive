@@ -7,7 +7,6 @@ import os
 import pathlib
 import reasoning_index
 import sqlite3
-import sys
 import time
 import uuid
 from typing import Any, Dict, Optional
@@ -32,9 +31,11 @@ def connect_catalog(config: Dict[str, Any]) -> sqlite3.Connection:
     path = catalog_path(config)
     conn = sqlite3.connect(str(path), timeout=60)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA page_size=16384")  # Applies to a new catalog only; its rows are long texts.
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA cache_size=-262144")
     make_schema(conn)
     conn.commit()
     if path.exists():
@@ -47,15 +48,19 @@ def connect_catalog_readonly(config: Dict[str, Any]) -> sqlite3.Connection:
     return open_readonly(catalog_path(config))
 
 
-def open_readonly(path: pathlib.Path) -> sqlite3.Connection:
+def open_readonly(path: pathlib.Path, *, check_same_thread: bool = True) -> sqlite3.Connection:
     """Read a catalog or restored historical index, including checkpointed WAL files."""
     path = path.expanduser().resolve()
     for attempt in range(3):
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)
+            conn = sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True, timeout=60, check_same_thread=check_same_thread
+            )
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA cache_size=-32768")
+            conn.execute("PRAGMA mmap_size=2147483648")
             conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             return conn
         except sqlite3.OperationalError:
@@ -67,9 +72,13 @@ def open_readonly(path: pathlib.Path) -> sqlite3.Connection:
     # read-only WAL shared-memory handle immediately after a clean checkpoint.
     # Immutable mode is safe only when no uncheckpointed sidecar exists.
     if not pathlib.Path(str(path) + "-wal").exists() and not pathlib.Path(str(path) + "-journal").exists():
-        conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=60)
+        conn = sqlite3.connect(
+            path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=60, check_same_thread=check_same_thread
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA cache_size=-32768")
+        conn.execute("PRAGMA mmap_size=2147483648")
         return conn
     raise sqlite3.OperationalError(f"unable to open read-only catalog: {path}")
 
@@ -260,6 +269,22 @@ def make_schema(conn: sqlite3.Connection) -> None:
             completed_utc TEXT,
             PRIMARY KEY(harness,session_id,source_sha256,generator_version)
         );
+        CREATE TABLE IF NOT EXISTS transcript_workspaces(
+            harness TEXT NOT NULL,
+            relpath TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            byte_offset INTEGER NOT NULL,
+            prefix_sha256 TEXT NOT NULL,
+            workspaces_json TEXT NOT NULL,
+            PRIMARY KEY(harness,relpath)
+        );
+        CREATE TABLE IF NOT EXISTS devices(
+            device TEXT PRIMARY KEY,
+            snapshot TEXT NOT NULL,
+            shared_utc TEXT NOT NULL,
+            pulled_utc TEXT NOT NULL
+        );
         """
     )
     conn.execute(BLOCKS_FTS_SQL)
@@ -275,7 +300,7 @@ def make_schema(conn: sqlite3.Connection) -> None:
 
 def _clone_checkpointed_catalog(conn: sqlite3.Connection, destination: pathlib.Path) -> bool:
     """Clone only while a writer lock proves the main file is complete."""
-    if sys.platform != "darwin" or conn.in_transaction:
+    if not utils.MACOS or conn.in_transaction:
         return False
     source_name = conn.execute("PRAGMA database_list").fetchone()[2]
     if not source_name:
@@ -308,6 +333,48 @@ def _clone_checkpointed_catalog(conn: sqlite3.Connection, destination: pathlib.P
     return False
 
 
+AUTHORITATIVE_TABLES = (
+    "captures",
+    "files",
+    "latest_files",
+    "health_checks",
+    "legacy_backups",
+    "records",
+    "summary_jobs",
+    "sessions",
+)
+LIVE_METADATA_TABLES = AUTHORITATIVE_TABLES + (
+    "indexed_files",
+    "reasoning_scan_state",
+    "transcript_workspaces",
+)
+
+
+def _clear_sqlite_sidecars(path: pathlib.Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = pathlib.Path(str(path) + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
+
+
+def validate_live_metadata(conn: sqlite3.Connection) -> None:
+    """Fast per-table integrity check on the live catalog's authoritative metadata."""
+    existing = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    for table in LIVE_METADATA_TABLES:
+        if table not in existing:
+            continue
+        try:
+            result = conn.execute(f'PRAGMA quick_check("{table}")').fetchone()
+        except sqlite3.OperationalError:
+            # SQLite <3.37 lacks PRAGMA quick_check(table); verify table readability.
+            conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()
+            continue
+        if not result or result[0] != "ok":
+            raise RuntimeError(f"live catalog quick_check({table}) returned {result}")
+
+
 def validate_catalog_snapshot(path: pathlib.Path) -> None:
     backup = open_readonly(path)
     try:
@@ -318,11 +385,90 @@ def validate_catalog_snapshot(path: pathlib.Path) -> None:
         backup.close()
 
 
-def backup_catalog_to_stage(conn: sqlite3.Connection, stage: pathlib.Path, *, validate: bool = True) -> Dict[str, Any]:
+def _export_authoritative_catalog(conn: sqlite3.Connection, destination: pathlib.Path) -> None:
+    """Write a schema-complete catalog containing all authoritative tables without derived FTS bloat."""
+    if destination.exists():
+        destination.unlink()
+    _clear_sqlite_sidecars(destination)
+    source_name = conn.execute("PRAGMA database_list").fetchone()[2]
+    dst = sqlite3.connect(str(destination), timeout=60)
+    try:
+        dst.execute("PRAGMA journal_mode=DELETE")
+        dst.execute("PRAGMA synchronous=OFF")
+        dst.execute("PRAGMA foreign_keys=OFF")
+        dst.execute("PRAGMA cache_size=-262144")
+        make_schema(dst)
+        dst.commit()
+        if source_name and pathlib.Path(source_name).is_file():
+            dst.execute("ATTACH DATABASE ? AS src", (source_name,))
+            try:
+                src_tables = {
+                    row[0] for row in dst.execute("SELECT name FROM src.sqlite_master WHERE type='table'")
+                }
+                for table in AUTHORITATIVE_TABLES:
+                    if table not in src_tables:
+                        continue
+                    src_cols = [row[1] for row in dst.execute(f'PRAGMA src.table_info("{table}")')]
+                    dst_cols = {row[1] for row in dst.execute(f'PRAGMA main.table_info("{table}")')}
+                    common = [col for col in src_cols if col in dst_cols]
+                    if not common:
+                        continue
+                    cols_sql = ",".join(f'"{col}"' for col in common)
+                    dst.execute(
+                        f'INSERT INTO main."{table}"({cols_sql}) SELECT {cols_sql} FROM src."{table}"'
+                    )
+                dst.commit()
+            finally:
+                dst.execute("DETACH DATABASE src")
+        else:
+            src_tables = {
+                row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            for table in AUTHORITATIVE_TABLES:
+                if table not in src_tables:
+                    continue
+                src_cols = [row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                dst_cols = {row[1] for row in dst.execute(f'PRAGMA table_info("{table}")')}
+                common = [col for col in src_cols if col in dst_cols]
+                if not common:
+                    continue
+                cols_sql = ",".join(f'"{col}"' for col in common)
+                placeholders = ",".join("?" for _ in common)
+                rows = [tuple(row) for row in conn.execute(f'SELECT {cols_sql} FROM "{table}"')]
+                if rows:
+                    dst.executemany(
+                        f'INSERT INTO "{table}"({cols_sql}) VALUES({placeholders})',
+                        rows,
+                    )
+            dst.commit()
+        dst.execute("PRAGMA synchronous=FULL")
+        dst.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        dst.close()
+    _clear_sqlite_sidecars(destination)
+
+
+def backup_catalog_to_stage(
+    conn: sqlite3.Connection,
+    stage: pathlib.Path,
+    *,
+    validate: bool = True,
+    include_derived: bool = False,
+) -> Dict[str, Any]:
     if conn.in_transaction:
         raise RuntimeError("commit catalog changes before taking its recovery snapshot")
     destination = stage / "meta" / "catalog.sqlite"
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not include_derived:
+        _export_authoritative_catalog(conn, destination)
+        os.chmod(destination, 0o600)
+        if validate:
+            validate_catalog_snapshot(destination)
+        return {
+            "method": "authoritative-catalog-export",
+            "integrity": "ok" if validate else "pending",
+            "bytes": destination.stat().st_size,
+        }
     cloned = _clone_checkpointed_catalog(conn, destination)
     backup = sqlite3.connect(str(destination))
     try:
@@ -331,6 +477,7 @@ def backup_catalog_to_stage(conn: sqlite3.Connection, stage: pathlib.Path, *, va
         backup.execute("PRAGMA journal_mode=DELETE")
     finally:
         backup.close()
+    _clear_sqlite_sidecars(destination)
     os.chmod(destination, 0o600)
     if validate:
         validate_catalog_snapshot(destination)

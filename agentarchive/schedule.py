@@ -11,7 +11,7 @@ import uuid
 from privacy_filter import transcript_is_excluded, workspace_is_excluded
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import capture, catalog, common as utils, config as configuration, reports, storage
+from . import capture, catalog, common as utils, config as configuration, offsite, reports, storage
 
 
 def enqueue_hook(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -64,6 +64,8 @@ def power_eligible(
         if require_ac_power is None
         else require_ac_power
     )
+    if not utils.MACOS:
+        return True, "power state is not checked on this system"
     battery = utils.run(["/usr/bin/pmset", "-g", "batt"], check=False)
     text = (battery.stdout or "") + (battery.stderr or "")
     on_ac_power = "AC Power" in text
@@ -97,6 +99,11 @@ def run_scheduled(config: Dict[str, Any]) -> Dict[str, Any]:
     try:
         with storage.exclusive_lock(config, wait=False):
             result = capture.capture(config, reason, refresh_legacy_documents=False)
+            if offsite.enabled(config):
+                try:  # Another device's sessions must never fail this device's own capture.
+                    result["pulled"] = offsite.pull(config)
+                except Exception as exc:
+                    result["pulled"] = {"error": f"the next run retries it: {exc}"}
     except RuntimeError as exc:
         if "already running" in str(exc):
             return {"status": "coalesced", "reason": str(exc)}

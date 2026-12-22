@@ -34,7 +34,7 @@ def check(path):
         if name.endswith((".py", ".js", ".jsx", ".css", ".html", ".md", ".toml", ".txt", "METADATA", "PKG-INFO")):
             if PERSONAL_PATH.search(data) or TOKEN.search(data):
                 raise ValueError(f"Personal path or credential-shaped value in distribution: {name}")
-    for required in ("agent_archive.py", "agentarchive/portable.py", "agentarchive/web/index.html", "agentarchive/web/THIRD_PARTY_NOTICES.txt"):
+    for required in ("agent_archive.py", "agentarchive/offsite.py", "agentarchive/web/index.html", "agentarchive/web/THIRD_PARTY_NOTICES.txt"):
         if not any(name == required or name.endswith("/" + required) for name in names):
             raise ValueError(f"Incomplete distribution; missing {required}")
     print(f"{path.name}: {len(names)} files; required runtime present; privacy checks passed")

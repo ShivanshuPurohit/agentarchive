@@ -89,7 +89,7 @@ class ToolCallBackfillTests(unittest.TestCase):
     def test_failed_backfill_rolls_back_evidence_and_checkpoint_then_retries(self):
         self.legacy_index()
         count = self.conn.execute("SELECT count(*) FROM blocks").fetchone()[0]
-        with mock.patch.object(indexing, "insert_reference", side_effect=RuntimeError("injected failure")):
+        with mock.patch.object(indexing, "insert_references", side_effect=RuntimeError("injected failure")):
             with self.assertRaisesRegex(RuntimeError, "injected failure"):
                 self.index("failed")
         self.assertEqual(self.conn.execute("SELECT count(*) FROM blocks").fetchone()[0], count)

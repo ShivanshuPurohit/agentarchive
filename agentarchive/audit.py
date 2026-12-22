@@ -13,7 +13,9 @@ import stat
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from . import common as utils, config as configuration, metadata, storage
+from privacy_filter import excluded_roots
+
+from . import common as utils, config as configuration, exclusion, metadata, storage
 from .common import DURABLE_CAPTURE_STATUSES
 
 
@@ -289,6 +291,10 @@ def audit_staging(config: Dict[str, Any], conn: sqlite3.Connection) -> Dict[str,
     audits: List[Dict[str, Any]] = []
     summaries: List[Dict[str, Any]] = []
     for stage in staging_candidates(config, conn):
+        if excluded_roots(config) and (stage / "data").is_dir() and not (stage / "meta" / "restore-sentinel.json").is_file():
+            # Interrupted before the inventory, so perhaps also before excluded workspaces were taken out.
+            sessions = exclusion.remove_sessions(config, stage, set(), conn)
+            exclusion.remove_traces(config, stage, sessions, set(), conn)
         audit = audit_incomplete_stage(stage, by_path, by_content)
         destination = write_staging_audit(config, audit)
         audits.append(audit)

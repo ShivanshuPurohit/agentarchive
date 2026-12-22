@@ -14,18 +14,86 @@ import pathlib
 import re
 import secrets
 import sqlite3
+import struct
 import threading
 import time
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from privacy_filter import transcript_is_excluded, workspace_is_excluded
+from agentarchive import antigravity, config as configuration
+from agentarchive.common import open_transcript_head, transcript_stat
+from privacy_filter import (
+    make_workspace_checker, transcript_is_excluded, transcript_is_excluded_cached, workspace_is_excluded,
+)
 from transcript_model import TRANSCRIPT_SUFFIXES, IndexCache, flatten, source_variant, transcript_page
 from transcript_media import load_asset
 
 REGISTRY_REFRESH_SECONDS = 300
+CLAUDE_ION_ASAR = pathlib.Path("/Applications/Claude.app/Contents/Resources/ion-dist.asar")
+
+
+def _claude_app_fonts(asar_path: pathlib.Path = CLAUDE_ION_ASAR) -> Dict[str, Tuple[str, bytes]]:
+    """Load Anthropic UI fonts from a local Claude.app install at runtime (never committed)."""
+    if not asar_path.is_file():
+        return {}
+    try:
+        with asar_path.open("rb") as handle:
+            head = handle.read(16)
+            if len(head) < 16:
+                return {}
+            _dsize, hsize, _osize, slen = struct.unpack("<4I", head)
+            if slen <= 0 or slen > 64 * 1024 * 1024:
+                return {}
+            header = json.loads(handle.read(slen).decode("utf-8"))
+            base_offset = 8 + hsize
+            v1 = header.get("files", {}).get("assets", {}).get("files", {}).get("v1", {}).get("files", {})
+            css_candidates = [
+                (int(meta["size"]), name, meta)
+                for name, meta in v1.items()
+                if name.endswith(".css") and isinstance(meta, dict) and "offset" in meta and "size" in meta
+            ]
+            if not css_candidates:
+                return {}
+            css_candidates.sort(reverse=True)
+            css_size, _, css_meta = css_candidates[0]
+            if css_size > 16 * 1024 * 1024:
+                return {}
+            handle.seek(base_offset + int(css_meta["offset"]))
+            css = handle.read(css_size).decode("utf-8", "ignore")
+            wanted = {
+                ("anthropic-sans", "normal"): "/fonts/anthropic-sans.woff2",
+                ("anthropic-sans-roman-fallback", "normal"): "/fonts/anthropic-sans-fallback.woff2",
+                ("anthropic-sans", "italic"): "/fonts/anthropic-sans-italic.woff2",
+                ("anthropic-mono", "normal"): "/fonts/anthropic-mono.woff2",
+                ("anthropic-mono", "italic"): "/fonts/anthropic-mono-italic.woff2",
+            }
+            fonts: Dict[str, Tuple[str, bytes]] = {}
+            for block_match in re.finditer(r"@font-face\s*\{([^}]+)\}", css):
+                block = block_match.group(1)
+                fam = re.search(r"font-family:\s*([^;]+)", block)
+                src = re.search(r"url\(([^)]+\.woff2)\)", block)
+                if not fam or not src:
+                    continue
+                family = fam.group(1).strip().strip("'\"")
+                style_match = re.search(r"font-style:\s*([^;]+)", block)
+                style = style_match.group(1).strip() if style_match else "normal"
+                route = wanted.get((family, style))
+                if not route or route in fonts:
+                    continue
+                fname = pathlib.PurePosixPath(src.group(1).strip().strip("'\"")).name
+                fmeta = v1.get(fname)
+                if not isinstance(fmeta, dict) or "offset" not in fmeta or "size" not in fmeta:
+                    continue
+                fsize = int(fmeta["size"])
+                if fsize <= 0 or fsize > 4 * 1024 * 1024:
+                    continue
+                handle.seek(base_offset + int(fmeta["offset"]))
+                fonts[route] = ("font/woff2", handle.read(fsize))
+            return fonts
+    except (OSError, ValueError, KeyError, struct.error):
+        return {}
 
 
 def _iso_mtime(path: pathlib.Path) -> str:
@@ -62,8 +130,11 @@ def _readonly(path: pathlib.Path) -> sqlite3.Connection:
 
 
 def _first_json(path: pathlib.Path, ceiling: int = 512 * 1024) -> Dict[str, Any]:
-    with path.open("rb") as handle:
-        raw = handle.readline(ceiling + 1)
+    for size in (64 * 1024, ceiling + 1):
+        with open_transcript_head(path, size) as handle:
+            raw = handle.readline(ceiling + 1)
+        if raw.endswith(b"\n"):
+            break
     if len(raw) > ceiling:
         return {}
     try:
@@ -73,7 +144,8 @@ def _first_json(path: pathlib.Path, ceiling: int = 512 * 1024) -> Dict[str, Any]
         return {}
 
 
-def _claude_prefix(path: pathlib.Path, ceiling: int = 192 * 1024) -> Dict[str, str]:
+def _claude_prefix(path: pathlib.Path, ceiling: int = 192 * 1024) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    first: Dict[str, Any] = {}
     result: Dict[str, str] = {}
     read = 0
     try:
@@ -85,6 +157,8 @@ def _claude_prefix(path: pathlib.Path, ceiling: int = 192 * 1024) -> Dict[str, s
                 read += len(raw)
                 with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
                     obj = json.loads(raw)
+                    if not first and isinstance(obj, dict):
+                        first = obj
                     if obj.get("type") == "custom-title" and obj.get("customTitle"):
                         result["custom"] = str(obj["customTitle"])
                     elif obj.get("type") == "ai-title" and obj.get("aiTitle"):
@@ -105,7 +179,7 @@ def _claude_prefix(path: pathlib.Path, ceiling: int = 192 * 1024) -> Dict[str, s
                             result.setdefault("prompt", prompt)
     except OSError:
         pass
-    return result
+    return first, result
 
 
 def _prompt_title(text: str) -> str:
@@ -129,7 +203,7 @@ def _prompt_title(text: str) -> str:
 def _codex_prompt(path: pathlib.Path, ceiling: int = 256 * 1024) -> str:
     read = 0
     try:
-        with path.open("rb") as handle:
+        with open_transcript_head(path, ceiling) as handle:
             while read < ceiling:
                 raw = handle.readline(min(ceiling - read, 512 * 1024) + 1)
                 if not raw or len(raw) + read > ceiling:
@@ -145,6 +219,42 @@ def _codex_prompt(path: pathlib.Path, ceiling: int = 256 * 1024) -> str:
     except OSError:
         pass
     return ""
+
+
+def _antigravity_prefix(path: pathlib.Path, ceiling: int = 192 * 1024) -> Dict[str, str]:
+    result: Dict[str, str] = {}
+    read = 0
+    try:
+        with path.open("rb") as handle:
+            while read < ceiling:
+                raw = handle.readline(min(ceiling - read, 512 * 1024) + 1)
+                if not raw or len(raw) + read > ceiling:
+                    break
+                read += len(raw)
+                with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+                    obj = json.loads(raw)
+                    if not isinstance(obj, dict):
+                        continue
+                    started = str(obj.get("created_at") or obj.get("timestamp") or "")
+                    if started and "started" not in result:
+                        result["started"] = started
+                    model = str(obj.get("model") or "")
+                    if model and "model" not in result:
+                        result["model"] = model
+                    step_type = str(obj.get("type") or "")
+                    if step_type == "USER_INPUT" and "prompt" not in result:
+                        title = _prompt_title(antigravity.clean_user_text(str(obj.get("content") or "")))
+                        if title:
+                            result["prompt"] = title
+                    elif step_type == "SYSTEM_MESSAGE":
+                        cleaned, sender = antigravity.clean_system_text(str(obj.get("content") or ""))
+                        if sender and "sender" not in result and obj.get("step_index") == 0 and "prompt" not in result:
+                            result["sender"] = sender
+                        if cleaned and "system_prompt" not in result:
+                            result["system_prompt"] = _prompt_title(cleaned)
+    except OSError:
+        pass
+    return result
 
 
 @dataclass
@@ -172,95 +282,144 @@ class Source:
 
 
 class Registry:
-    def __init__(self, config: Dict[str, Any]):
+    def __init__(self, config: Dict[str, Any], lazy_children: bool = False):
         self.config = config
         self.sources: Dict[str, Source] = {}
         self.by_path: Dict[str, str] = {}
         self._refresh_lock = threading.Lock()
         self._refreshing = False
         self.refreshed = 0.0
-        self._build()
+        self._build(skip_children=lazy_children)
+        if lazy_children:
+            self._refreshing = True
+            threading.Thread(target=self._refresh_worker, daemon=True).start()
 
-    def _overlays(self) -> tuple[Dict[str, Dict[str, str]], Dict[str, str], Dict[tuple, Dict[str, Any]]]:
+    def _overlays(
+        self,
+    ) -> tuple[Dict[str, Dict[str, str]], Dict[str, str], Dict[tuple, Dict[str, Any]], Dict[tuple, Dict[str, Any]]]:
         recent: Dict[tuple, Dict[str, Any]] = {}
+        excluded = make_workspace_checker(self.config)
         db = pathlib.Path(self.config["state_root"]) / "catalog.sqlite"
         if db.is_file():
             conn = _readonly(db)
             try:
                 for row in conn.execute("SELECT * FROM sessions"):
-                    if not workspace_is_excluded(self.config, row["cwd"]):
+                    if not excluded(row["cwd"]):
                         recent[(row["harness"], row["session_id"])] = dict(row)
             finally:
                 conn.close()
         claude: Dict[str, Dict[str, str]] = {}
-        root = pathlib.Path(self.config["sources"]["claude"]["root"]).expanduser()
-        history = root / "history.jsonl"
-        if history.is_file():
-            with history.open("rb") as handle:
-                for raw in handle:
-                    with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
-                        row = json.loads(raw)
-                        if workspace_is_excluded(self.config, row.get("project")):
-                            continue
-                        sid, text = str(row.get("sessionId") or ""), str(row.get("display") or "").strip()
-                        if not sid:
-                            continue
-                        item = claude.setdefault(sid, {})
-                        if text and not text.startswith("/") and text not in {"login", "logout"}:
-                            item.setdefault("title", " ".join(text.split())[:180])
-                        if row.get("project"):
-                            item["project"] = str(row["project"])
+        if "claude" in self.config.get("sources", {}):
+            root = pathlib.Path(self.config["sources"]["claude"]["root"]).expanduser()
+            history = root / "history.jsonl"
+            if history.is_file():
+                with history.open("rb") as handle:
+                    for raw in handle:
+                        with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+                            row = json.loads(raw)
+                            if excluded(row.get("project")):
+                                continue
+                            sid, text = str(row.get("sessionId") or ""), str(row.get("display") or "").strip()
+                            if not sid:
+                                continue
+                            item = claude.setdefault(sid, {})
+                            if text and not text.startswith("/") and text not in {"login", "logout"}:
+                                item.setdefault("title", " ".join(text.split())[:180])
+                            if row.get("project"):
+                                item["project"] = str(row["project"])
         codex: Dict[str, str] = {}
-        croot = pathlib.Path(self.config["sources"]["codex"]["root"]).expanduser()
-        names = croot / "session_index.jsonl"
-        if names.is_file():
-            with names.open("rb") as handle:
-                for raw in handle:
-                    with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
-                        row = json.loads(raw)
-                        if ("codex", row.get("id")) in recent and row.get("thread_name"):
-                            codex[str(row["id"])] = str(row["thread_name"])
-        return claude, codex, recent
+        if "codex" in self.config.get("sources", {}):
+            croot = pathlib.Path(self.config["sources"]["codex"]["root"]).expanduser()
+            names = croot / "session_index.jsonl"
+            if names.is_file():
+                with names.open("rb") as handle:
+                    for raw in handle:
+                        with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
+                            row = json.loads(raw)
+                            if ("codex", row.get("id")) in recent and row.get("thread_name"):
+                                codex[str(row["id"])] = str(row["thread_name"])
+        ag: Dict[tuple, Dict[str, Any]] = {}
+        if "antigravity" in self.config.get("sources", {}):
+            aroot = pathlib.Path(self.config["sources"]["antigravity"]["root"]).expanduser()
+            for surface in antigravity.SURFACES:
+                for cid, entry in antigravity.load_surface_metadata(aroot, surface).items():
+                    if not any(map(excluded, entry.get("workspaces") or [])):
+                        ag[(surface, cid)] = entry
+        return claude, codex, recent, ag
 
-    def _add(self, source: Source) -> None:
-        if not source.path.is_file():
+    def _add(self, source: Source, resolved: bool = False) -> None:
+        path = source.path if resolved else source.path.resolve()
+        if not resolved and not path.is_file():
             return
-        canonical = str(source.path.resolve())
+        canonical = str(path)
         if canonical in self.by_path:
             return
-        source.path = source.path.resolve()
-        source.source_id = _source_id(source.harness, source.path)
+        source.path = path
+        source.source_id = _source_id(source.harness, path)
         self.sources[source.source_id] = source
         self.by_path[canonical] = source.source_id
 
-    def _add_live(self, claude: Dict[str, Dict[str, str]], codex: Dict[str, str], recent: Dict[tuple, Dict[str, Any]]) -> None:
+    def _add_live(
+        self,
+        claude: Dict[str, Dict[str, str]],
+        codex: Dict[str, str],
+        recent: Dict[tuple, Dict[str, Any]],
+        ag: Dict[tuple, Dict[str, Any]],
+        skip_children: bool = False,
+    ) -> None:
         database = pathlib.Path(self.config["state_root"]) / "catalog.sqlite"
         if not database.is_file():
             return
-        conn = _readonly(database)
-        try:
-            coordinates = list(conn.execute("SELECT harness,relpath FROM indexed_files"))
-        finally:
-            conn.close()
-        for coordinate in coordinates:
+        with contextlib.closing(_readonly(database)) as conn:
+            self._add_indexed(conn, claude, codex, recent, ag, skip_children)
+
+    def _add_indexed(
+        self,
+        conn: sqlite3.Connection,
+        claude: Dict[str, Dict[str, str]],
+        codex: Dict[str, str],
+        recent: Dict[tuple, Dict[str, Any]],
+        ag: Dict[tuple, Dict[str, Any]],
+        skip_children: bool,
+    ) -> None:
+        state = configuration.state_root(self.config)
+        roots = {harness: pathlib.Path(source["root"]).expanduser().resolve()
+                 for harness, source in self.config.get("sources", {}).items()}
+        surfaces: Dict[Tuple[pathlib.Path, str], Dict[str, Dict[str, Any]]] = {}
+        for coordinate in conn.execute("SELECT harness,relpath FROM indexed_files").fetchall():
             harness, rel = coordinate["harness"], coordinate["relpath"]
-            if harness not in ("claude", "codex") or not rel.endswith(TRANSCRIPT_SUFFIXES):
+            if harness not in ("claude", "codex", "antigravity") or not rel.endswith(TRANSCRIPT_SUFFIXES):
+                continue
+            if harness not in roots:
+                continue
+            if skip_children and harness == "claude" and ("/subagents/" in f"/{rel}" or "/workflows/" in f"/{rel}"):
                 continue
             captured = harness == "claude" and rel.startswith("claude/")
-            root = (pathlib.Path(self.config["state_root"]) / "inbox" if captured else
-                    pathlib.Path(self.config["sources"][harness]["root"]).expanduser()).resolve()
-            path = (root / rel).resolve()
-            if root not in path.parents:
+            pulled = rel.startswith("devices/")
+            root = state / "inbox" if captured else state / "devices" if pulled else roots[harness]
+            path = (root / rel if captured else configuration.raw_path(self.config, harness, rel)).resolve()
+            if root not in path.parents or not path.is_file():
                 continue
-            if not path.is_file() or transcript_is_excluded(self.config, path):
+            meta: Dict[str, Any] = {}
+            if harness == "antigravity" and (coords := antigravity.transcript_coordinates(path)):
+                home, surface, owner = coords
+                if pulled and (home, surface) not in surfaces:
+                    surfaces[home, surface] = antigravity.load_surface_metadata(home, surface)
+                meta = surfaces[home, surface].get(owner, {}) if pulled else ag.get((surface, owner), {})
+            if transcript_is_excluded_cached(
+                self.config, conn, harness, rel, path, antigravity_workspaces=meta.get("workspaces"),
+            ):
                 continue
-            first = _first_json(path)
             if harness == "claude":
-                child = "/subagents/" in f"/{rel}" or "/workflows/" in f"/{rel}" or bool(first.get("agentId"))
+                child_path = "/subagents/" in f"/{rel}" or "/workflows/" in f"/{rel}"
+                if child_path:
+                    first, prefix = _first_json(path), {}
+                else:
+                    first, prefix = _claude_prefix(path)
+                child = child_path or bool(first.get("agentId"))
                 workflow = "/workflows/" in f"/{rel}"
                 owner = str(first.get("agentId") or path.stem) if child else str(first.get("sessionId") or path.stem)
                 root_id = str(first.get("sessionId") or path.stem)
-                prefix = _claude_prefix(path) if not child else {}
                 overlay = claude.get(root_id, {})
                 first_message = first.get("message") if isinstance(first.get("message"), dict) else {}
                 child_title = _prompt_title(flatten(first_message.get("content"))) if child else ""
@@ -270,7 +429,30 @@ class Registry:
                 kind = "workflow" if workflow else ("subagent" if child else "main")
                 model, updated = prefix.get("model", ""), prefix.get("started", "") or _iso_mtime(path)
                 parent = ""
+            elif harness == "antigravity":
+                owner = coords[2] if coords else path.stem
+                meta = meta or antigravity.conversation_metadata(path)
+                row = recent.get((harness, owner), {})
+                prefix = _antigravity_prefix(path)
+                parent = str(meta.get("parent_id") or row.get("parent_id") or prefix.get("sender") or "")
+                root_id = str(meta.get("root_id") or row.get("root_id") or parent or owner)
+                kind = "subagent" if parent else "main"
+                title = (
+                    str(meta.get("title") or "")
+                    or _prompt_title(str(row.get("first_prompt") or ""))
+                    or prefix.get("prompt")
+                    or str(meta.get("role") or meta.get("agent_name") or "")
+                    or prefix.get("system_prompt")
+                    or ""
+                )
+                project = str(meta.get("cwd") or row.get("cwd") or "")
+                model = str(row.get("model") or prefix.get("model") or "")
+                updated = str(
+                    row.get("ended_utc") or meta.get("updated") or row.get("started_utc")
+                    or prefix.get("started") or _iso_mtime(path)
+                )
             else:
+                first = _first_json(path)
                 payload = first.get("payload") if isinstance(first.get("payload"), dict) else first
                 owner = str(payload.get("id") or path.stem)
                 root_id = str(payload.get("session_id") or owner)
@@ -291,8 +473,9 @@ class Registry:
             if source_variant(rel) != "canonical":
                 kind = "pre-import"
             self._add(Source("", harness, path, rel, owner, root_id, parent, kind,
-                             "captured" if captured else "archived" if "archived_sessions" in rel else "live",
-                             title, project, model, updated))
+                             "captured" if captured else "shared" if pulled
+                             else "archived" if "archived_sessions" in rel else "live",
+                             title, project, model, updated), resolved=True)
 
     def _legacy_claude_path(self, database: pathlib.Path, relpath: str) -> Optional[pathlib.Path]:
         with contextlib.suppress(IndexError):
@@ -316,11 +499,11 @@ class Registry:
                         path = self._legacy_claude_path(database, row["relpath"])
                         if not path or transcript_is_excluded(self.config, path):
                             continue
-                        first = _first_json(path)
+                        first, prefix = _claude_prefix(path)
                         child = row["kind"] == "subagent"
                         owner = str(first.get("agentId") or path.stem) if child else path.stem
                         root = str(first.get("sessionId") or owner)
-                        prefix, overlay = _claude_prefix(path), claude.get(owner, {})
+                        overlay = claude.get(owner, {})
                         self._add(Source("", "claude", path, str(row["relpath"]), owner, root,
                                          parent=root if child else "", kind="subagent" if child else "main", storage="legacy",
                                          title=(prefix.get("custom") or prefix.get("ai") or overlay.get("title")
@@ -346,11 +529,12 @@ class Registry:
             finally:
                 conn.close()
 
-    def _build(self) -> None:
+    def _build(self, skip_children: bool = False) -> None:
         self.sources, self.by_path = {}, {}
-        claude, codex, recent = self._overlays()
-        self._add_live(claude, codex, recent)
-        self._add_legacy(claude, codex)
+        claude, codex, recent, ag = self._overlays()
+        self._add_live(claude, codex, recent, ag, skip_children=skip_children)
+        if not skip_children:
+            self._add_legacy(claude, codex)
         self.refreshed = time.monotonic()
 
     def _refresh_worker(self) -> None:
@@ -381,6 +565,9 @@ class Registry:
             source = self.sources.get(source_id)
         if not source:
             raise KeyError("unknown source")
+        with contextlib.closing(_readonly(pathlib.Path(self.config["state_root"]) / "catalog.sqlite")) as conn:
+            if transcript_is_excluded_cached(self.config, conn, source.harness, source.relpath, source.path):
+                raise KeyError("unknown source")
         return source
 
     def route_path(self, raw_path: str) -> Optional[Source]:
@@ -392,7 +579,7 @@ class Registry:
 
     def sessions(self, query: str, harness: str, children: bool, cursor: str, limit: int) -> Dict[str, Any]:
         self.maybe_refresh()
-        priorities = {"live": 4, "archived": 3, "captured": 2, "legacy": 1}
+        priorities = {"live": 5, "archived": 4, "shared": 3, "captured": 2, "legacy": 1}
         canonical: Dict[tuple, Source] = {}
         with self._refresh_lock:
             sources = tuple(self.sources.values())
@@ -419,17 +606,18 @@ class Registry:
 class ViewerState:
     def __init__(self, config: Dict[str, Any], search: Callable[..., List[Dict[str, Any]]]):
         self.config, self.search = config, search
-        self.registry, self.cache = Registry(config), IndexCache(4)
+        self.registry, self.cache = Registry(config, lazy_children=True), IndexCache(8)
         self.token = secrets.token_urlsafe(32)
         self.authority = ""
         self.lock = threading.RLock()
         from agentarchive.runtime import viewer_root
         root = viewer_root(pathlib.Path(__file__).resolve().parent)
         if not (root / "index.html").is_file():
-            raise RuntimeError("Viewer build missing. Run npm --prefix viewer ci && npm --prefix viewer run build.")
+            raise RuntimeError(f"Viewer assets missing under {root}")
         self.assets = {"/" + path.relative_to(root).as_posix():
                        (mimetypes.guess_type(path.name)[0] or "application/octet-stream", path.read_bytes())
                        for path in root.rglob("*") if path.is_file() and not path.is_symlink()}
+        self.assets.update(_claude_app_fonts())
         self.assets["/"] = self.assets["/index.html"]
 
     def status(self) -> Dict[str, Any]:
@@ -444,15 +632,14 @@ class ViewerState:
                 "contract": "Search is capture-bounded; opened transcripts are read live from authoritative JSONL."}
 
     def source_status(self, source: Source) -> Dict[str, Any]:
-        result = {"live_bytes": source.path.stat().st_size, "indexed_bytes": None, "live_delta": None}
-        root = pathlib.Path(self.config["sources"][source.harness]["root"]).expanduser().resolve()
-        with contextlib.suppress(ValueError):
-            rel = source.path.relative_to(root).as_posix()
+        result = {"live_bytes": transcript_stat(source.path).st_size, "indexed_bytes": None, "live_delta": None}
+        coordinate = configuration.raw_coordinate(self.config, source.path)
+        if coordinate:
             db = pathlib.Path(self.config["state_root"]) / "catalog.sqlite"
             conn = _readonly(db)
             try:
                 row = conn.execute("SELECT size_bytes,last_capture FROM indexed_files WHERE harness=? AND relpath=?",
-                                   (source.harness, rel)).fetchone()
+                                   coordinate).fetchone()
                 if row:
                     result.update({"indexed_bytes": row[0], "indexed_capture": row[1],
                                    "live_delta": row[0] != result["live_bytes"]})
@@ -481,7 +668,7 @@ def _handler(state: ViewerState) -> type[http.server.BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
@@ -534,7 +721,7 @@ def _handler(state: ViewerState) -> type[http.server.BaseHTTPRequestHandler]:
                 elif parsed.path == "/api/sessions":
                     q = query.get("q", [""])[0][:256]
                     harness = query.get("harness", [""])[0]
-                    if harness not in {"", "claude", "codex"}:
+                    if harness not in {"", "claude", "codex", "antigravity"}:
                         raise ValueError("invalid harness")
                     self._json(state.registry.sessions(q, harness, query.get("children", ["0"])[0] == "1",
                                                        query.get("cursor", [""])[0],
@@ -586,7 +773,7 @@ def _handler(state: ViewerState) -> type[http.server.BaseHTTPRequestHandler]:
                         elif len(tail) == 1:
                             page = transcript_page(index,
                                                    _bounded_int(query, "from_line", 1, 1, max(1, index.line_count)),
-                                                   _bounded_int(query, "limit", 120, 20, 200),
+                                                   _bounded_int(query, "limit", 350, 20, 500),
                                                    _bounded_int(query, "focus_line", 0, 0, max(1, index.line_count)))
                             page.update({"source": source.public(), "freshness": state.source_status(source)})
                             with state.registry._refresh_lock:

@@ -32,7 +32,7 @@ class TranscriptModelTests(unittest.TestCase):
             {"type": "custom-title", "customTitle": "Chosen title", "sessionId": "c"},
             {"type": "assistant", "sessionId": "c", "message": {"model": "claude-test", "content": [
                 {"type": "thinking", "thinking": "private hypothesis", "signature": "DO_NOT_SHOW"},
-                {"type": "tool_use", "id": "call-a", "name": "Bash", "input": {"command": "false"}},
+                {"type": "tool_use", "id": "call-a", "name": "Bash", "input": {"command": "false", "description": "Run failing probe"}},
             ]}},
             {"type": "user", "sessionId": "c", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": "call-a", "is_error": True, "content": "failed"}
@@ -46,6 +46,7 @@ class TranscriptModelTests(unittest.TestCase):
         self.assertEqual(len(index.calls["call-a"]), 3)
         tool = next(item for item in page["items"] if item["kind"] == "tool")
         self.assertEqual(tool["status"], "error")
+        self.assertEqual(tool["description"], "Run failing probe")
         self.assertIn("private hypothesis", json.dumps(page))
         self.assertNotIn("DO_NOT_SHOW", json.dumps(page))
 

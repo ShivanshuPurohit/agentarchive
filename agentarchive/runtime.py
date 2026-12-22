@@ -1,4 +1,4 @@
-"""One runtime file inventory for installation, portable export, and SSD seeding."""
+"""The files an installed AgentArchive runs from."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ def viewer_root(source_root: pathlib.Path) -> pathlib.Path:
     return packaged if (packaged / "index.html").is_file() else source_root / "viewer" / "dist"
 
 def copy_runtime(source_root: pathlib.Path, destination: pathlib.Path) -> None:
-    """Copy the complete query runtime without caches or machine config."""
+    """Copy the complete runtime without caches or machine config, and drop what an older version left there."""
     entrypoint = source_root / "agent_archive.py"
     if not entrypoint.is_file():
         entrypoint = source_root / "agent-archive"
@@ -30,7 +30,7 @@ def copy_runtime(source_root: pathlib.Path, destination: pathlib.Path) -> None:
     files.extend((path, path.relative_to(source_root)) for path in sorted(package.glob("*.py")))
     viewer = viewer_root(source_root)
     if not (viewer / "index.html").is_file():
-        raise FileNotFoundError("Build the viewer before packaging: cd viewer && npm ci && npm run build")
+        raise FileNotFoundError(f"Viewer assets missing under {viewer}")
     files.extend((path, pathlib.Path("agentarchive/web") / path.relative_to(viewer)) for path in sorted(viewer.rglob("*"))
                  if path.is_file() and not path.is_symlink())
     for source, relative in files:
@@ -39,3 +39,7 @@ def copy_runtime(source_root: pathlib.Path, destination: pathlib.Path) -> None:
         if source.resolve() != target.resolve():
             shutil.copy2(source, target)
         target.chmod(0o700 if relative.name == "agent-archive" else 0o600)
+    current = {destination / relative for _, relative in files}
+    for old in [*(destination / "agentarchive").glob("*.py"), destination / "export-portable-state"]:
+        if old not in current and old.is_file():
+            old.unlink()

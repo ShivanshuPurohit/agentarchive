@@ -1,93 +1,95 @@
-# AgentArchive across macOS and WSL
+# Your sessions on every device
 
-The capture service owns one writable catalog. Other devices receive consistent
-query snapshots and retained transcript files; they do not merge SQLite state.
+Your devices share one folder, for example on Google Drive. `agent-archive backup` uploads
+the sessions made on the device it runs on and fetches everyone else's. Each device then
+searches all of them from its own disk, online or not.
 
-| Flow | Data | Behavior |
-|---|---|---|
-| Raw history replica | Claude projects/file history and Codex sessions/attachments | Syncthing transfers changes between the harness homes. |
-| Portable query state | Consistent catalog, manifests, indexes, and reader runtime | The capture host publishes; the receiving device reads. |
-| Recovery backup | Encrypted restic snapshots, or an explicitly chosen plaintext cloud backup | Kept separately from the live query surface. |
+- **Shared:** the session folders, with transcripts, tool output and Claude's project notes,
+  and the titles and workspaces of Antigravity sessions.
+- **Never shared:** logins, settings, prompt histories, app databases, the search index, and
+  everything under `excluded_workspaces`.
+- **Where they appear:** in `search`, `context` and the viewer. The Claude and Codex apps
+  still list only their own device's sessions.
 
-Do not resume the same session UUID on two devices concurrently. Conflicting
-files are retained for inspection, not silently treated as another conversation.
+The shared folder is an encrypted, deduplicated [restic](https://restic.net) repository, so
+a session is uploaded once and later only what was added to it. A session you delete on one
+device stays available on the others.
 
-## Export a query snapshot
+## Google Drive, once
 
-```bash
-python3 scripts/export_portable_state.py
-```
-
-The default destination is `~/.local/share/AgentArchivePortable`. The exporter
-uses SQLite's backup API and replaces the published catalog atomically. Sync
-that directory with a Send Only folder on the producer and Receive Only on the
-consumer. The live catalog's WAL and shared-memory files are not transport data.
-
-On WSL, use the received reader with its portable configuration:
+1. Install [rclone](https://rclone.org/install/), on a Mac with `brew install rclone`.
+2. [Make your own Google client ID](https://rclone.org/drive/#making-your-own-client-id) and
+   publish its app. An app left in testing is signed out by Google every week.
+3. Sign in. A browser opens:
 
 ```bash
-python3 ~/.local/share/AgentArchivePortable/bin/agent-archive \
-  --config ~/.local/share/AgentArchivePortable/config.portable.json \
-  search 'QUERY'
+rclone config create gdrive drive scope=drive.file client_id=YOUR_ID client_secret=YOUR_SECRET
 ```
 
-Raw transcript paths resolve through the receiving device's own `~/.claude`
-and `~/.codex` directories. Authentication files, live application databases,
-settings, and installation identities are not merged into those directories.
+With the scope `drive.file`, rclone reaches only the files it created itself.
 
-## Seed an SSD
-
-On the capture host, choose a destination explicitly or set
-`ssd_seed_destination` in the local configuration:
+## The first device
 
 ```bash
-python3 scripts/create_ssd_seed.py --destination /Volumes/ARCHIVE/agent-archive
+agent-archive configure-offsite rclone:gdrive:agentarchive
 ```
 
-The seed contains checksummed tar files, a consistent portable catalog, and a
-WSL installer. Configured historical archives require explicit `seed_paths`;
-see [CONFIGURATION.md](CONFIGURATION.md). With no legacy indexes configured,
-the seed contains only the current history and portable query state.
-
-Inside WSL, run the installer from the selected seed directory:
+It asks for a new password. Every device needs that same one, and nobody can open the folder
+without it. Nothing is uploaded until the next backup:
 
 ```bash
-bash /mnt/DRIVE/agent-archive/mac-seed-EXAMPLE/install_wsl_seed.sh
+agent-archive backup
 ```
 
-The installer verifies the tar checksums and configured databases before
-activation. Existing identical files are reused; differing files go into the
-import's conflicts directory. It installs the reader wrapper and adds bounded
-archive-lookup instructions to both harnesses' local instruction files, with
-backups of the previous files. See [the SSD guide](scripts/SSD_README.md).
+Any other folder restic can open works the same way, such as `/Volumes/DISK/agentarchive`.
 
-## Configure synchronization
+## Each further device
 
-Run Syncthing inside the same WSL environment used by Claude and Codex. Obtain
-that device's ID with `syncthing device-id`, then pass the actual peer ID to
-`scripts/configure_syncthing.py`; use `--help` for its source/receiver options.
-The helper previews changes by default. `--apply` writes the configuration and
-preserves its previous state for recovery.
+On Linux, or in WSL on Windows:
 
-Device IDs, remote names, and local source locations are machine configuration.
-Keep them outside the source repository. The helper derives privacy exclusions
-from the selected AgentArchive configuration before sharing the raw folders.
+1. Install rclone and restic 0.19 or newer. Ubuntu's own restic is too old, so take
+   [restic's](https://github.com/restic/restic/releases).
+2. Copy `~/.config/rclone/rclone.conf` from the first device. It holds the Google sign-in, so
+   treat it like a password. The new device then needs no sign-in of its own.
+3. Install AgentArchive from a checkout of this repository:
 
-## Optional plaintext cloud recovery
+```bash
+python3 agent_archive.py install
+```
 
-`scripts/plain_cloud_backup.py` uses an already configured Google Drive rclone
-remote and separate device namespaces. It copies changed files, retains replaced
-versions, and does not propagate source deletions. It excludes the rebuildable
-portable catalog from this cloud flow.
+4. Set `excluded_workspaces` in `~/.local/share/AgentArchive/config.json` before the first
+   backup. Each device keeps its own list: it decides what that device shares, and what it
+   shows of the others' sessions.
+5. Connect it with the same password, then back up:
 
-This optional complete-home backup has a wider scope than normal searchable
-capture: harness homes can contain credentials and excluded-workspace history.
-The command requires explicit acknowledgement of both before even preparing
-its operations. Inspect `--help` and the planned sources before using `--apply`.
-The encrypted alternative is `agent-archive configure-offsite`.
+```bash
+agent-archive configure-offsite rclone:gdrive:agentarchive
+```
 
-## Recovery boundary
+```bash
+agent-archive backup
+```
 
-A Mac application database is not a replacement for a WSL application's live
-state. Restore backups into a separate directory and inspect them first. Keep
-raw evidence, query snapshots, and machine-specific application state distinct.
+6. Tell the agents there about it, in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`: "Search
+   earlier sessions from all devices with `~/.local/bin/agent-archive search 'QUERY'`."
+
+The first backup there downloads every session so far. After that only new ones move.
+`agent-archive pull` fetches without backing up.
+
+## Good to know
+
+- Do not copy AgentArchive's own state folder to another device. It holds the identity that
+  tells the devices apart.
+- Each harness has one folder per device, `sources.HARNESS.root` in the configuration. If
+  you run an agent on Windows itself instead of in WSL, point it at
+  `/mnt/c/Users/example/.claude`, for example.
+- Never run restic's `forget` or `prune` on the shared folder: it also holds sessions that no
+  device has as a file any more. `agent-archive prune` cleans only the local repository.
+- If a device is offline during a backup, the backup itself still succeeds. The next one
+  uploads what is missing.
+- If everything else is lost, restic alone can restore any device's sessions. `restic
+  snapshots` lists the device names:
+
+```bash
+restic -r rclone:gdrive:agentarchive restore latest --host DEVICE --target sessions
+```

@@ -22,6 +22,7 @@ class ArchiveScheduleTests(unittest.TestCase):
         scheduled = inspect.getsource(aa.run_scheduled)
         self.assertIn("refresh_legacy_documents=False", scheduled)
 
+    @unittest.skipUnless(common.MACOS, "only macOS reports its power state")
     def test_scheduled_work_is_power_gated(self):
         config = {"require_ac_power": True, "skip_low_power_mode": True}
 

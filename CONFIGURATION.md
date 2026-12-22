@@ -1,22 +1,24 @@
 # Configuration
 
 `agent-archive install` writes the complete configuration to
-`~/Library/Application Support/AgentArchive/config.json`. Keep that generated
-file local. `--config PATH` selects a different complete configuration file.
+`~/Library/Application Support/AgentArchive/config.json`, on Linux
+`~/.local/share/AgentArchive/config.json`. Keep that generated file local.
+`--config PATH` selects a different complete configuration file.
 
 ## Source and storage settings
 
 | Setting | Purpose |
 |---|---|
 | `state_root` | Private catalog, indexes, manifests, runtime, and operational state. |
-| `sources.claude.root`, `sources.codex.root` | Harness homes; defaults are derived from the current user's home. |
+| `sources.claude.root`, `sources.codex.root`, `sources.pi.root`, `sources.muse.root`, `sources.kimi.root`, `sources.antigravity.root` | Harness homes; defaults are `~/.claude`, `~/.codex`, `~/.pi/agent`, `~/.local/share/muse`, `~/.kimi-code`, and `~/.gemini` (covering both `antigravity/` app and `antigravity-cli/` `agy`). |
 | `sources.HARNESS.paths`, `sources.HARNESS.sqlite` | Retained paths and databases captured through SQLite's backup API. |
 | `sources.HARNESS.legacy_cutoff_utc` | Optional cutoff when earlier non-tool content is already covered by a historical index. Empty on new installations. |
-| `excluded_workspaces` | Workspace roots omitted from searchable capture and the viewer. |
+| `excluded_workspaces` | Workspace roots left out of capture, search and the viewer, with everything their sessions left in shared app files. |
 | `restic_binary` | Executable location, discovered from `PATH` on installation. |
 | `local_repository` | Encrypted local recovery repository. |
 | `password_command` | Command restic uses to obtain its password. Keep credentials outside the source repository. |
 | `restic_host` | Snapshot host identity; defaults to `agentarchive`. |
+| `offsite` | The folder all your devices share, written by `configure-offsite`. See [CROSS_DEVICE.md](CROSS_DEVICE.md). |
 
 ## Existing installation identities
 
@@ -53,27 +55,14 @@ Markdown routing documents are indexed from the directory containing
 document for the generated entrypoint. `legacy_workspaces` identifies archive
 trees used by explicit legacy backup and deduplication commands.
 
-For SSD seeding, also set `workspace` and `seed_paths` on each legacy entry:
-
 ```json
 {
   "harness": "claude",
   "name": "Earlier Claude history",
-  "workspace": "~/Archives/claude",
   "database": "~/Archives/claude/analysis/cutoff/claude_index.sqlite",
-  "start_here": "~/Archives/claude/analysis/complete/START_HERE.md",
-  "seed_paths": ["source_snapshot/claude_home_example/projects"]
+  "start_here": "~/Archives/claude/analysis/complete/START_HERE.md"
 }
 ```
-
-`seed_paths` are relative to `workspace`. They name the raw evidence directories
-to copy; the database and routing document are included separately. The seed
-preserves these relative paths and rewrites its reader configuration for WSL.
-No particular archive date, username, or volume name is assumed.
-
-`ssd_seed_destination` can hold a local SSD destination so the seed command can
-be run without `--destination`. Neither this path nor peer device IDs belong
-in the source repository.
 
 ## Local files and publication
 

@@ -13,6 +13,7 @@ import pathlib
 import re
 import urllib.parse
 
+from agentarchive import antigravity
 from privacy_filter import workspace_is_excluded
 
 MAX_ASSET = 24 * 1024 * 1024
@@ -23,7 +24,37 @@ TEXT_TYPES = {"text/html", "text/plain", "text/markdown", "text/csv", "applicati
 MARKDOWN_IMAGE = re.compile(r"!\[([^\]\n]*)\]\((?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)")
 
 
+def _antigravity_component_value(obj, number):
+    step_type = str(obj.get("type") or "")
+    media = [item for item in (obj.get("media") or []) if isinstance(item, dict)]
+    if step_type == "USER_INPUT":
+        cleaned = antigravity.clean_user_text(str(obj.get("content") or ""))
+        offset = 1 if (cleaned or not media) else 0
+        if number >= offset and number - offset < len(media):
+            return media[number - offset]
+        return obj.get("content") or ""
+    if step_type == "PLANNER_RESPONSE":
+        offset = (
+            int(bool(obj.get("thinking")))
+            + int(bool(obj.get("content")))
+            + sum(1 for call in (obj.get("tool_calls") or []) if isinstance(call, dict))
+        )
+        if number >= offset and number - offset < len(media):
+            return media[number - offset]
+        content_idx = int(bool(obj.get("thinking")))
+        if obj.get("content") and number == content_idx:
+            return obj.get("content")
+        return {}
+    if step_type in {"GENERIC", "SYSTEM_MESSAGE"}:
+        if number >= 1 and number - 1 < len(media):
+            return media[number - 1]
+        return obj.get("content") or ""
+    return obj
+
+
 def component_value(harness, obj, number):
+    if harness == "antigravity":
+        return _antigravity_component_value(obj, number)
     payload = obj.get("payload", obj) if harness == "codex" else obj.get("message", obj)
     content = payload.get("content")
     if isinstance(content, list) and payload.get("type") not in {"function_call_output", "custom_tool_call_output"}:
@@ -59,6 +90,11 @@ def assets_in(value):
                 visit(child, depth + 1)
         elif isinstance(item, dict):
             kind = item.get("type")
+            if not kind and isinstance(item.get("uri"), str) and isinstance(item.get("mime_type"), str):
+                uri = item["uri"]
+                name = pathlib.Path(urllib.parse.unquote(urllib.parse.urlsplit(uri).path)).name or "Attachment"
+                add(uri, item["mime_type"], name)
+                return
             if isinstance(kind, str) and kind in MEDIA_TYPES:
                 source = item.get("source") or item.get("resource") or item.get("input_audio") or item
                 if isinstance(source, dict):
@@ -136,6 +172,8 @@ def load_asset(config, index, line, number, asset_number):
             candidate = pathlib.Path(index.cwd) / candidate
         candidate = candidate.resolve()
         roots = [index.path.parent / "attachments"]
+        if index.harness == "antigravity" and len(index.path.parents) >= 4 and index.path.parents[3].name == "brain":
+            roots.append(index.path.parents[2])
         if index.cwd:
             roots.append(pathlib.Path(index.cwd).expanduser().resolve())
         if workspace_is_excluded(config, str(candidate)) or not any(candidate.is_relative_to(root) for root in roots):

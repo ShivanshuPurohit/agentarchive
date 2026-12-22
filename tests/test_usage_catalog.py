@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 import agent_archive as aa
-from agentarchive import receipts
+from agentarchive import receipts, storage
 
 CLAUDE = "77777777-7777-4777-8777-777777777777"
 CODEX = "88888888-8888-4888-8888-888888888888"
@@ -172,7 +172,7 @@ class UsageCatalogTests(unittest.TestCase):
 
         try:
             with mock.patch.object(receipts, "live_snapshots", return_value={"capture-1": "kept"}), \
-                    mock.patch.object(receipts, "restore", side_effect=restore):
+                    mock.patch.object(storage, "restore_files", side_effect=restore):
                 dry = receipts.backfill(self.config, conn, dry_run=True)
                 self.assertEqual((dry["restorable"], dry["unrecoverable"], dry["snapshots"], dry["bytes"]), (1, 1, 1, 2))
                 self.assertEqual(self.rows(conn), [])

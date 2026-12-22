@@ -6,10 +6,11 @@ import pathlib
 import re
 import hashlib
 import reasoning_index
-from privacy_filter import transcript_is_excluded, workspace_is_excluded
+from privacy_filter import transcript_is_excluded, transcript_is_excluded_cached, workspace_is_excluded
 from typing import Any, Dict
 
-from . import catalog, search
+from . import catalog, config as configuration, search
+from .common import COORDINATE_FORMS
 
 
 def verified_live_legacy_path(config, harness, original, relative, line_no, digest):
@@ -47,7 +48,7 @@ def indexed_context(
     try:
         summary_match = re.fullmatch(r"s:([1-9][0-9]*)", coordinate)
         reasoning_match = re.fullmatch(r"r:codex:([1-9][0-9]*)", coordinate)
-        hit_match = re.fullmatch(r"i:(claude|codex):([1-9][0-9]*)", coordinate)
+        hit_match = re.fullmatch(r"i:(claude|codex|pi|muse|kimi|antigravity):([1-9][0-9]*)", coordinate)
         legacy_match = re.fullmatch(r"l:(claude|codex):([1-9][0-9]*)", coordinate)
         if reasoning_match:
             if before or after:
@@ -60,10 +61,18 @@ def indexed_context(
                 f"[reasoning payload sha256={payload['text_sha256']} "
                 f"occurrences={evidence['occurrence_count']}]\n{payload['text'].strip()}\n"
             ]
-            codex_root = pathlib.Path(config["sources"]["codex"]["root"]).expanduser().resolve()
             for occurrence in evidence["occurrences"]:
+                raw = configuration.raw_path(config, "codex", occurrence["source_relpath"]).resolve()
+                if config.get("excluded_workspaces"):
+                    owner = conn.execute("SELECT cwd FROM sessions WHERE harness='codex' AND session_id=?",
+                                         (occurrence["session_id"],)).fetchone()
+                    if ((owner and workspace_is_excluded(config, owner[0]))
+                            or transcript_is_excluded_cached(
+                                config, conn, "codex", occurrence["source_relpath"], raw,
+                            )):
+                        raise ValueError("context belongs to an excluded workspace")
                 pieces.append(
-                    f"[source {codex_root / occurrence['source_relpath']}:{occurrence['line_no']} "
+                    f"[source {raw}:{occurrence['line_no']} "
                     f"session={occurrence['session_id']} kind={occurrence['kind']} "
                     f"capture={occurrence['capture_id']}]\n"
                 )
@@ -171,10 +180,7 @@ def indexed_context(
                     raise ValueError("incremental hit ID is absent from the current catalog")
                 relative = selected["source_relpath"]
                 line_no = int(selected["line_no"])
-                path = (
-                    pathlib.Path(config["sources"][harness]["root"]).expanduser().resolve()
-                    / relative
-                )
+                path = configuration.raw_path(config, harness, relative).resolve()
                 if before or after:
                     rows = conn.execute(
                         """
@@ -194,25 +200,14 @@ def indexed_context(
                     raw_path, raw_line = coordinate.rsplit(":", 1)
                     line_no = int(raw_line)
                 except (ValueError, AttributeError) as exc:
-                    raise ValueError(
-                        "context target must be i:/l:HARNESS:BLOCK_ID, r:codex:PAYLOAD_ID, "
-                        "s:DOCUMENT_ID, or absolute PATH:LINE"
-                    ) from exc
+                    raise ValueError(f"unrecognized context target {coordinate!r}") from exc
                 path = pathlib.Path(raw_path).expanduser().resolve()
                 if not path.is_absolute() or line_no <= 0:
                     raise ValueError("context coordinate must use an absolute path and positive line")
-                harness = ""
-                relative = ""
-                for candidate, definition in config["sources"].items():
-                    root = pathlib.Path(definition["root"]).expanduser().resolve()
-                    try:
-                        relative = str(path.relative_to(root))
-                    except ValueError:
-                        continue
-                    harness = candidate
-                    break
-                if not harness:
-                    raise ValueError("context path is outside the indexed Claude/Codex source roots")
+                found = configuration.raw_coordinate(config, path)
+                if not found:
+                    raise ValueError("context path is outside the configured source roots")
+                harness, relative = found
                 rows = conn.execute(
                     """
                     SELECT block_id,line_no,block_index,timestamp,role,kind,tool_name,
@@ -225,9 +220,11 @@ def indexed_context(
                 ).fetchall()
                 source_label = coordinate
             if not rows:
-                raise ValueError("no indexed block exists at that coordinate; inspect the live raw file")
+                raise ValueError("no indexed block exists at that coordinate; check the latest filtered capture")
             owners = conn.execute("SELECT cwd FROM sessions WHERE harness=? AND source_relpath=?", (harness, relative))
-            if any(workspace_is_excluded(config, owner[0]) for owner in owners) or transcript_is_excluded(config, path):
+            if any(workspace_is_excluded(config, owner[0]) for owner in owners) or transcript_is_excluded_cached(
+                config, conn, harness, relative, path
+            ):
                 raise ValueError("context belongs to an excluded workspace")
             pieces = []
             for row in rows:

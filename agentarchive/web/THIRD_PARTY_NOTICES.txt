@@ -1,0 +1,4 @@
+AgentArchive Rollout Viewer — Third-Party Notices
+
+This viewer is implemented in dependency-free HTML, CSS, and vanilla JavaScript.
+No third-party JavaScript, WASM, CSS, or font binaries are bundled in this package.

@@ -141,7 +141,10 @@ class ReasoningIndexTests(unittest.TestCase):
             config["sources"]["codex"]["root"] = str(root / "codex")
             aa.ensure_private_tree(root / "state")
             conn = aa.connect_catalog(config)
-            payload_id, _ = ri._payload_id(conn, "Complete the rung card before implementation.")
+            text = "Complete the rung card before implementation."
+            payload_id = conn.execute(
+                "INSERT INTO reasoning_payloads(text_sha256,text) VALUES(?,?)", (aa.sha256_text(text), text),
+            ).lastrowid
             conn.execute(
                 """
                 INSERT INTO reasoning_occurrences(

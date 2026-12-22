@@ -18,6 +18,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(defaults["legacy_workspaces"], [])
         self.assertTrue(all(not value["legacy_cutoff_utc"] for value in defaults["sources"].values()))
 
+    @unittest.skipUnless(common.MACOS, "Keychain and launchd exist only on macOS")
     def test_existing_keychain_snapshot_and_job_identities_are_consumed(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
